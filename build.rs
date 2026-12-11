@@ -3,7 +3,7 @@
 //! Resolution order:
 //! 1. `GHOSTTY_VT_LIB_DIR` — a directory containing only `libghostty-vt.a`
 //!    (e.g. from a `zig build -Demit-lib-vt` source build; see
-//!    `spikes/ghostty-vt/README.md`).
+//!    `README.md (Terminal backend section)`).
 //! 2. `vendor/libghostty-vt/macos-arm64_x86_64/` inside this repo, if present.
 //! 3. macOS only: download the pinned prebuilt XCFramework from
 //!    release.files.ghostty.org (SHA-256 verified) into
@@ -114,7 +114,7 @@ fn main() {
             None => panic!(
                 "libghostty-vt {VERSION} not available: download failed or checksum mismatch. \
                  Set GHOSTTY_VT_LIB_DIR to a directory containing libghostty-vt.a \
-                 (see spikes/ghostty-vt/README.md)."
+                 (see README.md (Terminal backend section))."
             ),
         }
     } else if target.contains("linux") {
@@ -126,13 +126,13 @@ fn main() {
         }
         panic!(
             "libghostty-vt not found on this Linux system. Build it with \
-             `zig build -Demit-lib-vt` (see spikes/ghostty-vt/README.md) and set \
+             `zig build -Demit-lib-vt` (see README.md (Terminal backend section)) and set \
              GHOSTTY_VT_LIB_DIR to its lib directory (containing only libghostty-vt.a)."
         );
     } else {
         panic!(
             "libghostty-vt: unsupported target {target}. Set GHOSTTY_VT_LIB_DIR to a \
-             directory containing libghostty-vt.a (see spikes/ghostty-vt/README.md)."
+             directory containing libghostty-vt.a (see README.md (Terminal backend section))."
         );
     }
 }

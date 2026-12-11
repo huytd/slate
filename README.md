@@ -149,8 +149,8 @@ src/
   palette.rs    fuzzy palette (nucleo): files, symbols, lines, commands
   panels.rs     file tree, outline, search results
   terminal.rs   terminal pane UI: grid renderer, input, find, vi mode (unit-tested)
-  ghostty.rs    libghostty-vt FFI wrapper: terminal, render snapshot, encoders, search
-  pty.rs        PTY spawn/read/write/resize threads
+  terminal/ghostty.rs   libghostty-vt FFI wrapper: terminal, render snapshot, encoders, search
+  terminal/pty.rs       PTY spawn/read/write/resize threads
   review.rs     Changes tree + full-file diff view
   git.rs        merge-base, changed files, viewed marks
   diff.rs       full-context diff parsing + word-level diff
@@ -161,7 +161,11 @@ src/
 - Layout and settings are kept in `~/Library/Application Support/slate` on macOS and in `~/.config/slate` elsewhere.
 - Review "viewed" marks are kept in `.git/git-review/viewed.json`. This is the same file the git-review TUI uses.
 
-**Terminal backend:** libghostty-vt (see `src/ghostty.rs` for the FFI wrapper, `src/pty.rs` for the PTY layer, `spikes/ghostty-vt/` for the original feasibility spike). On macOS `build.rs` downloads the pinned 1.1.0 XCFramework (SHA-256 verified) into `target/ghostty-vt-cache/` on first build. On Linux, build libghostty-vt from source (`zig build -Demit-lib-vt`, see the spike README) and set `GHOSTTY_VT_LIB_DIR` to a directory containing only `libghostty-vt.a`, or install it to `/usr/local/lib`.
+**Terminal backend:** libghostty-vt, wrapped in `src/terminal/ghostty.rs` (PTY layer in `src/terminal/pty.rs`). `build.rs` pins vt 1.1.0:
+
+- macOS: downloads the prebuilt XCFramework from `release.files.ghostty.org` (SHA-256 verified) into `target/ghostty-vt-cache/` on first build; no Zig or network needed afterwards.
+- Any platform: set `GHOSTTY_VT_LIB_DIR` to a directory containing only `libghostty-vt.a` (if the `.dylib` sits beside it, the linker picks that instead and the binary then needs `@rpath/libghostty-vt.1.dylib` at runtime).
+- Linux from source: clone ghostty at the matching `vt-1.1.0` tag, pre-fetch deps with `./nix/build-support/fetch-zig-cache.sh deps/libghostty-vt.txt`, then `ZIG_GLOBAL_CACHE_DIR=<empty dir> zig build --system <cache>/p -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast --prefix <dir>` and point `GHOSTTY_VT_LIB_DIR` at a static-only copy of `<dir>/lib`. The Zig version must match the release's `minimum_zig_version` major.minor exactly (1.1.x needs 0.17.x), and the build cache dir must be empty.
 
 ## Credits
 

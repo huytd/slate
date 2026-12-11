@@ -22,8 +22,11 @@ use gpui::{
 };
 
 use crate::editor::{MAC, primary};
-use crate::ghostty::{self, CursorShape, GhosttyTerm, Rgb, Shared};
-use crate::pty::{PtyChild, PtyEvent, SpawnOpts};
+mod ghostty;
+mod pty;
+
+use self::ghostty::{CursorShape, GhosttyTerm, Rgb, Shared};
+use self::pty::{PtyChild, PtyEvent, SpawnOpts};
 use crate::theme::{Col, Theme, hex, mul_alpha};
 
 actions!(slate_terminal, [TermPaste]);

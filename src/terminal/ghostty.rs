@@ -1,5 +1,5 @@
-//! Safe wrapper over libghostty-vt (see `spikes/ghostty-vt/` for the spike
-//! that validated this API surface and both link paths).
+//! Safe wrapper over libghostty-vt. Build/link notes live in the README's
+//! "Terminal backend" section.
 //!
 //! One `GhosttyTerm` owns the C terminal handle plus lazily-created
 //! render state, key/mouse encoders, and search. It's not thread-safe by
