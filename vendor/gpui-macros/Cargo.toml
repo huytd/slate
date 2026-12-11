@@ -1,0 +1,76 @@
+[package]
+edition = "2024"
+name = "gpui-macros"
+version = "0.3.0"
+build = false
+publish = true
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Macros used by gpui"
+readme = false
+license = "Apache-2.0"
+repository = "https://github.com/zed-industries/gpui"
+resolver = "2"
+
+[features]
+inspector = []
+
+[lib]
+name = "gpui_macros"
+path = "src/gpui_macros.rs"
+test = false
+doctest = true
+proc-macro = true
+
+
+
+
+
+
+
+[dependencies.heck]
+version = "0.5"
+
+[dependencies.proc-macro2]
+version = "1.0.93"
+
+[dependencies.quote]
+version = "1.0.9"
+
+[dependencies.syn]
+version = "2.0"
+features = [
+    "proc-macro",
+    "full",
+    "extra-traits",
+    "visit-mut",
+]
+default-features = true
+
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[lints.clippy]
+dbg_macro = "deny"
+declare_interior_mutable_const = "deny"
+disallowed_methods = "deny"
+large_enum_variant = "allow"
+let_underscore_future = "allow"
+nonminimal_bool = "allow"
+redundant_clone = "deny"
+single_range_in_vec_init = "allow"
+todo = "deny"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[lints.clippy.style]
+level = "allow"
+priority = -1
+
+[lints.rust.unexpected_cfgs]
+level = "allow"
+priority = 0

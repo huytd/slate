@@ -1,0 +1,671 @@
+//! Sidebar views: file tree, outline (symbols of the active file), project search.
+//! 22 px rows, twisties, Lucide file icons, git decorations.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+
+use gpui::{
+    AnyElement, App as GpuiApp, Context, Div, Entity, IntoElement, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+
+use crate::app::AppView;
+use crate::doc::Doc;
+use crate::icons::{self, file_icon, symbol_icon};
+use crate::input::TextInput;
+use crate::symbols::{self, Hit, Kind, SearchOpts, Symbol};
+use crate::theme::Theme;
+
+#[derive(Clone)]
+pub enum PanelAction {
+    Open { path: PathBuf, line: Option<usize>, col: usize },
+}
+
+pub const ROW_H: f32 = 22.0;
+const INDENT: f32 = 12.0;
+
+fn row_el(th: &Theme, selected: bool, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+    let mut d = div()
+        .id(id)
+        .h(px(ROW_H))
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_none()
+        .rounded(px(4.));
+    if selected {
+        d = d.bg(th.list_sel);
+    } else {
+        let hover = th.hover;
+        d = d.hover(move |this| this.bg(hover));
+    }
+    d
+}
+
+fn twistie_el(open: bool, th: &Theme) -> AnyElement {
+    let g = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
+    div().w(px(16.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 14.0, th.text_ui)).into_any_element()
+}
+
+pub fn open_action(app: &Entity<AppView>, path: PathBuf, line: Option<usize>, col: usize) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut GpuiApp) + 'static {
+    let app = app.clone();
+    move |_: &gpui::ClickEvent, _window, cx| {
+        let _ = app.update(cx, |a, cx| a.handle_panel_action(PanelAction::Open { path: path.clone(), line, col }, cx));
+    }
+}
+
+// ── file tree ─────────────────────────────────────────────────────────────────
+
+struct Dir {
+    dirs: BTreeMap<String, Dir>,
+    files: Vec<String>,
+}
+
+impl Default for Dir {
+    fn default() -> Self {
+        Dir { dirs: BTreeMap::new(), files: vec![] }
+    }
+}
+
+type TreeRow = (usize, String, String, bool); // depth, name, rel, is_dir
+
+pub struct FileTree {
+    root_dir: PathBuf,
+    files: Arc<Vec<String>>,
+    tree: Dir,
+    expanded: HashSet<String>,
+    rows: Vec<TreeRow>,
+    rows_key: (usize, u64),
+    generation: u64,
+    reveal: Option<String>,
+    pub scroll: UniformListScrollHandle,
+}
+
+impl FileTree {
+    pub fn new(root: &Path) -> Self {
+        FileTree {
+            root_dir: root.to_path_buf(),
+            files: Arc::new(vec![]),
+            tree: Dir::default(),
+            expanded: HashSet::new(),
+            rows: vec![],
+            rows_key: (usize::MAX, 0),
+            generation: 0,
+            reveal: None,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    pub fn set_files(&mut self, files: Arc<Vec<String>>) {
+        let mut root = Dir::default();
+        for f in files.iter() {
+            let parts: Vec<&str> = f.split('/').collect();
+            let mut d = &mut root;
+            for p in &parts[..parts.len() - 1] {
+                d = d.dirs.entry(p.to_string()).or_default();
+            }
+            d.files.push(f.clone());
+        }
+        self.tree = root;
+        self.files = files;
+        self.generation += 1;
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.generation += 1;
+    }
+
+    /// Expand the folders above `rel` and scroll it into view.
+    pub fn reveal(&mut self, rel: &str) {
+        let mut acc = String::new();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for p in &parts[..parts.len().saturating_sub(1)] {
+            acc.push_str(p);
+            acc.push('/');
+            self.expanded.insert(acc.clone());
+        }
+        self.generation += 1;
+        self.reveal = Some(rel.to_string());
+    }
+
+    fn rebuild(&mut self) {
+        fn walk(d: &Dir, depth: usize, prefix: &str, exp: &HashSet<String>, out: &mut Vec<TreeRow>) {
+            let mut names: Vec<&String> = d.dirs.keys().collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            for name in names {
+                let mut child = &d.dirs[name];
+                let mut label = name.clone();
+                let mut key = format!("{prefix}{name}/");
+                // compact single-child folder chains: src/core
+                while child.files.is_empty() && child.dirs.len() == 1 {
+                    let (n2, c2) = child.dirs.iter().next().unwrap();
+                    label = format!("{label}/{n2}");
+                    key = format!("{key}{n2}/");
+                    child = c2;
+                }
+                out.push((depth, label, key.clone(), true));
+                if exp.contains(&key) {
+                    walk(child, depth + 1, &key, exp, out);
+                }
+            }
+            let mut files: Vec<&String> = d.files.iter().collect();
+            files.sort_by_key(|f| f.rsplit('/').next().unwrap_or(f).to_lowercase());
+            for f in files {
+                out.push((depth, f.rsplit('/').next().unwrap_or(f).to_string(), f.clone(), false));
+            }
+        }
+        self.rows.clear();
+        let mut exp = self.expanded.clone();
+        for k in self.expanded.iter() {
+            let mut acc = String::new();
+            for seg in k.trim_end_matches('/').split('/') {
+                acc.push_str(seg);
+                acc.push('/');
+                exp.insert(acc.clone());
+            }
+        }
+        walk(&self.tree, 0, "", &exp, &mut self.rows);
+    }
+
+    fn toggle(&mut self, key: String) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.generation += 1;
+    }
+
+    pub fn element(&mut self, th: &Theme, active: Option<&Path>, status: &HashMap<PathBuf, char>, app: &Entity<AppView>) -> AnyElement {
+        let active_rel = active.and_then(|p| p.strip_prefix(&self.root_dir).ok()).map(|p| p.to_string_lossy().to_string());
+        if self.rows_key != (self.expanded.len(), self.generation) {
+            self.rebuild();
+            self.rows_key = (self.expanded.len(), self.generation);
+        }
+        if let Some(rel) = self.reveal.take() {
+            if let Some(r) = self.rows.iter().position(|row| row.2 == rel) {
+                self.scroll.scroll_to_item(r, ScrollStrategy::Nearest);
+            }
+        }
+        // folders containing changed files are tinted
+        let mut changed_dirs: HashMap<String, char> = HashMap::new();
+        for (p, s) in status {
+            if let Ok(rel) = p.strip_prefix(&self.root_dir) {
+                let rel = rel.to_string_lossy();
+                let mut acc = String::new();
+                let parts: Vec<&str> = rel.split('/').collect();
+                for seg in &parts[..parts.len().saturating_sub(1)] {
+                    acc.push_str(seg);
+                    acc.push('/');
+                    changed_dirs.entry(acc.clone()).or_insert(*s);
+                }
+            }
+        }
+        let rows = self.rows.clone();
+        let root_dir = self.root_dir.clone();
+        let expanded = self.expanded.clone();
+        let th = th.clone();
+        let active_rel = active_rel.clone();
+        let status = status.clone();
+        let changed_dirs = changed_dirs.clone();
+        let app_t = app.clone();
+        let scroll = self.scroll.clone();
+        let list = uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
+            let mut items = vec![];
+            for i in range {
+                let (depth, name, rel, is_dir) = &rows[i];
+                let is_active = active_rel.as_deref() == Some(rel.as_str());
+                let xpad = 8.0 + *depth as f32 * INDENT;
+                let mut row = row_el(&th, is_active, ("tree-row", i)).pl(px(xpad));
+                if *is_dir {
+                    let open = expanded.contains(rel);
+                    row = row.child(twistie_el(open, &th));
+                    let col = changed_dirs.get(rel).map(|s| th.status(*s)).unwrap_or(th.text_ui);
+                    row = row.child(div().ml(px(4.)).text_size(px(13.)).text_color(col).truncate().child(SharedString::from(name.clone())));
+                    if changed_dirs.contains_key(rel) {
+                        row = row.child(div().ml_auto().flex_none().w(px(6.)).h(px(6.)).rounded_full().bg(gpui::Hsla { a: col.a * 0.85, ..col }));
+                    }
+                    let key = rel.clone();
+                    let t = app_t.clone();
+                    row = row.on_click(move |_, _, cx| {
+                        let _ = t.update(cx, |a, cx| {
+                            a.tree.toggle(key.clone());
+                            cx.notify();
+                        });
+                    });
+                } else {
+                    let (g, gc) = file_icon(name);
+                    row = row.child(div().w(px(24.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, gc)));
+                    let st = status.get(&root_dir.join(rel)).copied();
+                    let col = st.map(|s| th.status(s)).unwrap_or(th.text_ui);
+                    row = row.child(div().text_size(px(13.)).text_color(col).truncate().child(SharedString::from(name.clone())));
+                    if let Some(s) = st {
+                        row = row.child(div().ml_auto().flex_none().pr(px(8.)).text_size(px(12.)).text_color(col).child(s.to_string()));
+                    }
+                    let click = open_action(&app_t, root_dir.join(rel), None, 0);
+                    row = row.on_click(click);
+                    let tip = rel.clone();
+                    let th_tip = th.clone();
+                    row = row.tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th_tip.clone(), cx));
+                }
+                items.push(row);
+            }
+            items
+        })
+        .track_scroll(&scroll)
+        .flex_1()
+        .w_full();
+        list.into_any_element()
+    }
+}
+
+// ── outline ──────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct Outline {
+    pub show_vars: bool,
+    pub scroll: UniformListScrollHandle,
+}
+
+pub fn doc_symbols(doc: &Doc) -> Vec<Symbol> {
+    symbols::scan_text(&doc.rel, doc.rope.lines().map(|l| l.to_string()))
+}
+
+/// The chain of symbols enclosing `line` (outermost first), using indentation for nesting.
+pub fn enclosing(syms: &[Symbol], line: usize) -> Vec<Symbol> {
+    let mut stack: Vec<&Symbol> = vec![];
+    for s in syms.iter() {
+        if s.line as usize > line {
+            break;
+        }
+        if s.kind == Kind::Variable {
+            continue;
+        }
+        while stack.last().is_some_and(|t| t.indent >= s.indent) {
+            stack.pop();
+        }
+        stack.push(s);
+    }
+    stack.into_iter().cloned().collect()
+}
+
+impl Outline {
+    pub fn element(&mut self, th: &Theme, syms: &[Symbol], cur_line: Option<usize>, path: Option<PathBuf>, app: &Entity<AppView>) -> AnyElement {
+        let th = th.clone();
+        let list: Vec<Symbol> = syms.iter().filter(|s| self.show_vars || s.kind != Kind::Variable || s.indent == 0).cloned().collect();
+        if list.is_empty() {
+            let msg = if path.is_none() { "The active editor cannot provide outline information." } else { "No symbols found in document." };
+            return div().pt(px(6.)).pl(px(20.)).text_size(px(12.5)).text_color(th.faint).child(msg.to_string()).into_any_element();
+        }
+        let here = cur_line.and_then(|cl| list.iter().rposition(|s| s.line as usize <= cl));
+        let mut indents: Vec<u16> = list.iter().map(|s| s.indent).collect();
+        indents.sort_unstable();
+        indents.dedup();
+        let app_t = app.clone();
+        let scroll = self.scroll.clone();
+        let path = path.unwrap_or_default();
+        uniform_list("outline", list.len(), move |range, _w, _cx| {
+            let mut items = vec![];
+            for i in range {
+                let s = &list[i];
+                let depth = indents.iter().position(|&d| d == s.indent).unwrap_or(0).min(6);
+                let (g, c) = symbol_icon(s.kind);
+                let mut row = row_el(&th, Some(i) == here, ("outline-row", i)).pl(px(10. + 16. + depth as f32 * INDENT));
+                row = row
+                    .child(div().w(px(20.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, c)))
+                    .child(div().text_size(px(13.)).text_color(th.text_ui).truncate().child(SharedString::from((*s.name).to_string())));
+                let click = open_action(&app_t, path.clone(), Some(s.line as usize), s.col as usize);
+                row = row.on_click(click);
+                items.push(row);
+            }
+            items
+        })
+        .track_scroll(&scroll)
+        .flex_1()
+        .w_full()
+        .into_any_element()
+    }
+}
+
+// ── project search ───────────────────────────────────────────────────────────
+
+type SearchResult = Result<(Vec<Hit>, bool), String>;
+
+pub struct Search {
+    root: PathBuf,
+    pub input: Entity<TextInput>,
+    query_owned: String,
+    regex: bool,
+    case: bool,
+    word: bool,
+    results: Vec<Hit>,
+    truncated: bool,
+    error: Option<String>,
+    running: Option<Receiver<SearchResult>>,
+    last_sent: String,
+    pub focus_pending: bool,
+    collapsed: HashSet<Arc<str>>,
+    edited_at: Option<std::time::Instant>,
+    pub scroll: UniformListScrollHandle,
+}
+
+impl Search {
+    pub fn new(root: &Path, cx: &mut Context<AppView>) -> Self {
+        let input = cx.new(|cx| {
+            let mut t = TextInput::new(cx);
+            t.placeholder = "Search".into();
+            t
+        });
+        Search {
+            root: root.to_path_buf(),
+            input,
+            query_owned: String::new(),
+            regex: false,
+            case: false,
+            word: false,
+            results: vec![],
+            truncated: false,
+            error: None,
+            running: None,
+            last_sent: String::new(),
+            focus_pending: false,
+            collapsed: HashSet::new(),
+            edited_at: None,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    pub fn query(&self, cx: &GpuiApp) -> String {
+        self.input.read(cx).content.to_string()
+    }
+
+    pub fn set_query(&self, q: &str, cx: &mut Context<AppView>) {
+        let q = q.to_string();
+        self.input.update(cx, |t, cx| t.set_content(q, cx));
+    }
+
+    pub fn set_word(&mut self, w: bool) {
+        self.word = w;
+    }
+
+    pub fn word_flag(&self) -> bool {
+        self.word
+    }
+
+    pub fn style_input(&self, th: &Theme, cx: &mut Context<AppView>) {
+        self.input.update(cx, |t, cx| {
+            t.set_style(th.text, th.faint, th.selection, th.cursor, 13.0, gpui::font(crate::icons::UI_FAMILY).family);
+            cx.notify();
+        });
+    }
+
+    pub fn on_input_changed(&mut self) {
+        self.edited_at = Some(std::time::Instant::now());
+    }
+
+    /// Sync query_owned from the input entity; returns true if it changed.
+    pub fn sync_query(&mut self, cx: &GpuiApp) -> bool {
+        let q = self.query(cx);
+        if q != self.query_owned {
+            self.query_owned = q;
+            self.edited_at = Some(std::time::Instant::now());
+            // focus_pending (⌘⇧F with selection) should run immediately
+            if self.focus_pending {
+                self.focus_pending = false;
+                self.start();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn run(&mut self, query: &str, word: bool) {
+        self.set_word(word);
+        self.query_owned = query.to_string();
+        self.start();
+    }
+
+    fn start(&mut self) {
+        self.last_sent = self.key();
+        let q = self.query_owned.clone();
+        if q.is_empty() {
+            self.results.clear();
+            self.running = None;
+            return;
+        }
+        let (tx, rx) = channel();
+        let root = self.root.clone();
+        let opts = SearchOpts { regex: self.regex, case: self.case, word: self.word };
+        std::thread::spawn(move || {
+            let _ = tx.send(symbols::search(&root, &q, &opts, 5000));
+        });
+        self.running = Some(rx);
+    }
+
+    fn key(&self) -> String {
+        format!("{}\u{0}{}{}{}", self.query_owned, self.regex, self.case, self.word)
+    }
+
+    /// Pump results + debounce. Returns true if state changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.running
+            && let Ok(r) = rx.try_recv()
+        {
+            self.running = None;
+            changed = true;
+            match r {
+                Ok((hits, trunc)) => {
+                    self.results = hits;
+                    self.truncated = trunc;
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(t) = self.edited_at
+            && t.elapsed().as_millis() > 300
+        {
+            self.edited_at = None;
+            if self.key() != self.last_sent && self.query_owned.chars().count() >= 2 {
+                self.start();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn element(&mut self, th: &Theme, app: &Entity<AppView>, cx: &GpuiApp) -> AnyElement {
+        // keep query_owned in sync with the input entity
+        let q = self.query(cx);
+        if q != self.query_owned {
+            self.query_owned = q;
+        }
+        let th = th.clone();
+        let mut counts: HashMap<Arc<str>, usize> = HashMap::new();
+        for h in &self.results {
+            *counts.entry(h.path.clone()).or_insert(0) += 1;
+        }
+        let mut rows: Vec<(bool, usize)> = vec![];
+        let mut last: Option<&Arc<str>> = None;
+        for (i, h) in self.results.iter().enumerate() {
+            if last != Some(&h.path) {
+                rows.push((true, i));
+                last = Some(&h.path);
+            }
+            if !self.collapsed.contains(&h.path) {
+                rows.push((false, i));
+            }
+        }
+        let results = self.results.clone();
+        let collapsed = self.collapsed.clone();
+        let app_t = app.clone();
+        let scroll = self.scroll.clone();
+        let root = self.root.clone();
+        let th_after = th.clone();
+        let list = uniform_list("search-results", rows.len(), move |range, _w, _cx| {
+            let mut items = vec![];
+            for &(header, i) in &rows[range] {
+                let h = &results[i];
+                if header {
+                    let open = !collapsed.contains(&h.path);
+                    let (dir, name) = h.path.rsplit_once('/').unwrap_or(("", &h.path));
+                    let (g, gc) = file_icon(name);
+                    let n = counts.get(&h.path).copied().unwrap_or(0).to_string();
+                    let mut row = row_el(&th, false, ("search-head", i)).pl(px(8.));
+                    row = row
+                        .child(twistie_el(open, &th))
+                        .child(div().w(px(24.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, gc)))
+                        .child(div().text_size(px(13.)).text_color(th.text_ui).flex_none().child(name.to_string()))
+                        .child(div().ml(px(6.)).text_size(px(12.)).text_color(th.faint).truncate().child(dir.to_string()))
+                        .child(
+                            div()
+                                .ml_auto()
+                                .flex_none()
+                                .mr(px(8.))
+                                .px(px(6.))
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(th.list_sel)
+                                .text_size(px(11.))
+                                .text_color(th.text_ui)
+                                .child(n),
+                        );
+                    let path = h.path.clone();
+                    let t = app_t.clone();
+                    row = row.on_click(move |_, _, cx| {
+                        let _ = t.update(cx, |a, cx| {
+                            a.search.toggle_collapsed(path.clone());
+                            cx.notify();
+                        });
+                    });
+                    items.push(row);
+                } else {
+                    let text = h.text.trim_start().to_string();
+                    let lead = h.text.chars().count() - text.chars().count();
+                    let chars: Vec<char> = text.chars().collect();
+                    let mut segs: Vec<(String, bool)> = vec![];
+                    let mut pos = 0usize;
+                    for &(a, b) in &h.spans {
+                        let (a, b) = (a.saturating_sub(lead).min(chars.len()), b.saturating_sub(lead).min(chars.len()));
+                        if a > pos {
+                            segs.push((chars[pos..a].iter().collect(), false));
+                        }
+                        if b > a.max(pos) {
+                            segs.push((chars[a.max(pos)..b].iter().collect(), true));
+                            pos = b;
+                        }
+                    }
+                    if pos < chars.len() {
+                        segs.push((chars[pos..].iter().collect(), false));
+                    }
+                    let mut row = row_el(&th, false, ("search-hit", i)).pl(px(36.)).pr(px(8.));
+                    let mut inner = div().flex().items_center().min_w_0().flex_1();
+                    for (seg, hot) in segs {
+                        if hot {
+                            inner = inner.child(div().flex_none().bg(th.find_match).text_size(px(12.5)).text_color(th.text).child(seg));
+                        } else {
+                            inner = inner.child(div().flex_none().text_size(px(12.5)).text_color(th.text_ui).child(seg));
+                        }
+                    }
+                    row = row.child(inner);
+                    let click = open_action(&app_t, root.join(&*h.path), Some(h.line as usize), h.col as usize);
+                    row = row.on_click(click);
+                    let tip = format!("{}:{}", h.path, h.line + 1);
+                    let th_tip = th.clone();
+                    row = row.tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th_tip.clone(), cx));
+                    items.push(row);
+                }
+            }
+            items
+        })
+        .track_scroll(&scroll)
+        .flex_1()
+        .w_full();
+
+        let mut seen = HashSet::new();
+        let nfiles = self.results.iter().filter(|h| seen.insert(h.path.clone())).count();
+        let status = if self.running.is_some() {
+            "Searching…".to_string()
+        } else if let Some(e) = &self.error {
+            e.clone()
+        } else if self.query_owned.is_empty() {
+            String::new()
+        } else if self.results.is_empty() {
+            "No results found.".into()
+        } else {
+            format!("{}{} results in {} files", self.results.len(), if self.truncated { "+" } else { "" }, nfiles)
+        };
+
+        let app_s = app.clone();
+        let toggles = [
+            (icons::CASE_SENSITIVE, "Match Case", self.case),
+            (icons::WHOLE_WORD, "Match Whole Word", self.word),
+            (icons::REGEX, "Use Regular Expression", self.regex),
+        ];
+        let mut head = div().flex().items_center().gap(px(4.)).px(px(12.)).pt(px(8.)).pb(px(2.));
+        head = head.child(
+            div()
+                .flex_1()
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .px(px(6.))
+                .rounded(px(4.))
+                .bg(th_after.input)
+                .border_1()
+                .border_color(th_after.border)
+                .child(self.input.clone()),
+        );
+        for (idx, (g, tip, on)) in toggles.iter().enumerate() {
+            let t = app_s.clone();
+            let idx = idx;
+            let on = *on;
+            let tip = tip.to_string();
+            let th2 = th_after.clone();
+            head = head.child(
+                div()
+                    .id(("search-toggle", idx))
+                    .w(px(22.))
+                    .h(px(22.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .when(on, |this| this.border_1().border_color(th2.accent).bg(crate::theme::mul_alpha(th2.accent, 0.25)))
+                    .child(icons::icon_el(*g, 15.0, if on { th_after.text } else { th_after.dim }))
+                    .on_click(move |_, _, cx| {
+                        let _ = t.update(cx, |a, cx| {
+                            match idx {
+                                0 => a.search.case = !a.search.case,
+                                1 => a.search.word = !a.search.word,
+                                _ => a.search.regex = !a.search.regex,
+                            }
+                            a.search.start();
+                            cx.notify();
+                        });
+                    })
+                    .tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th2.clone(), cx)),
+            );
+        }
+
+        let mut col = div().flex().flex_col().size_full().child(head);
+        if !status.is_empty() {
+            col = col.child(div().px(px(14.)).pt(px(4.)).text_size(px(12.)).text_color(th_after.faint).child(status));
+        }
+        col = col.child(div().h(px(4.)).flex_none());
+        col.child(list).into_any_element()
+    }
+
+    pub fn toggle_collapsed(&mut self, path: Arc<str>) {
+        if !self.collapsed.remove(&path) {
+            self.collapsed.insert(path);
+        }
+    }
+
+}

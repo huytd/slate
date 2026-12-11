@@ -1,0 +1,31 @@
+[package]
+name = "slate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+flume = "0.12"
+nucleo-matcher = "0.3.1"
+regex = "1.13.2"
+ropey = "1.6"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+similar = "3.2.1"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-onig"] }
+two-face = "0.5.3"
+unicode-segmentation = "1"
+unicode-width = "0.2.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+
+# gpui-macros 0.3.0 uses an unstable std API that does not compile on this stable rustc.
+# See vendor/gpui-macros/PATCH.md.
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }

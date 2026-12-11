@@ -1,0 +1,4017 @@
+//! The application shell. Layout: our own split-tree of tab groups fills the window with their
+//! pill tabs in the title row; a navigator column on the right switches between Files, Changes,
+//! Outline and Search and ends in a footer (branch, cursor, terminal toggle, settings). Also
+//! global actions/shortcuts, navigation history and persistence.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, AnyView, App as GpuiApp, Bounds, ClipboardItem, Context, Div, Entity, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
+    Window, canvas, div, prelude::*, px, size, uniform_list,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::doc::Doc;
+use crate::editor::{EditorCtx, EditorEvent, EditorView, MAC, editor_element};
+use crate::icons::{self, icon_el};
+use crate::input::InputEvent;
+use crate::palette::{Palette, Sources, Target, push_recent};
+use crate::panels::{self, FileTree, Outline, PanelAction, Search, doc_symbols};
+use crate::review::{Review, ReviewAction};
+use crate::symbols::{self, Index};
+use crate::syntax::{BUILTIN_THEME, Syntax};
+use crate::terminal::{TermCtx, TermView, terminal_element};
+use crate::theme::{Col, Theme, mul_alpha};
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
+pub enum Tab {
+    Welcome,
+    Editor(PathBuf),
+    Review,
+    Terminal(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Explorer,
+    Search,
+    Scm,
+    Outline,
+}
+
+fn def_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    font_size: f32,
+    theme: String,
+    #[serde(default = "def_true")]
+    minimap: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { font_size: 13.5, theme: BUILTIN_THEME.into(), minimap: true }
+    }
+}
+
+#[derive(Clone)]
+struct Loc {
+    path: PathBuf,
+    line: usize,
+    col: usize,
+}
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("Go to File", "⌘P"),
+    ("Go to Symbol in Workspace", "⌘T"),
+    ("Go to Symbol in Editor", "⌘R"),
+    ("Go to Line", "⌃G"),
+    ("Go to Definition", "F12"),
+    ("Find References", "⇧F12"),
+    ("Go Back", "⌃-"),
+    ("Go Forward", "⌃⇧-"),
+    ("Search: Find in Files", "⌘⇧F"),
+    ("View: Show Files", "⌘⇧E"),
+    ("View: Show Changes", "⌘⇧G"),
+    ("View: Toggle Navigator", "⌘B"),
+    ("View: Toggle Terminal Panel", "⌘J"),
+    ("View: Toggle Minimap", ""),
+    ("View: Show Outline", ""),
+    ("Terminal: New Terminal", "⌃⇧`"),
+    ("Terminal: Focus Terminal", "⌃`"),
+    ("Review: Open Changes", ""),
+    ("File: Save", "⌘S"),
+    ("File: Save All", "⌥⌘S"),
+    ("View: Close Editor", "⌘W"),
+    ("Symbols: Reindex Workspace", ""),
+    ("Git: Refresh", ""),
+    ("View: Zoom In (editor font)", "⌘="),
+    ("View: Zoom Out (editor font)", "⌘-"),
+    ("View: Reset Zoom", "⌘0"),
+    ("View: Reset Layout", ""),
+    ("File: Open Folder…", "⌘O"),
+    ("Shell Command: Install 'slate' Command in PATH", ""),
+    ("Preferences: Next Color Theme", ""),
+];
+
+/// Turn macOS key glyphs into Ctrl/Alt/Shift labels on other platforms.
+pub fn key_label(s: &str) -> String {
+    if MAC {
+        s.to_string()
+    } else {
+        s.replace('⌘', "Ctrl+").replace('⌥', "Alt+").replace('⌃', "Ctrl+").replace('⇧', "Shift+")
+    }
+}
+
+pub fn tooltip_any(text: String, th: Theme, cx: &mut GpuiApp) -> AnyView {
+    cx.new(|_| icons::TooltipText { text: text.into(), th }).into()
+}
+
+// ── layout tree ─────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Dir {
+    Row,
+    Col,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum NodeKind {
+    Leaf { tabs: Vec<Tab>, active: usize },
+    Split { dir: Dir, ratio: f32, a: Box<Node>, b: Box<Node> },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Node {
+    id: u64,
+    kind: NodeKind,
+}
+
+impl Node {
+    fn leaf(id: u64, tabs: Vec<Tab>) -> Node {
+        let active = 0;
+        Node { id, kind: NodeKind::Leaf { tabs, active } }
+    }
+    fn is_empty_leaf(&self) -> bool {
+        matches!(&self.kind, NodeKind::Leaf { tabs, .. } if tabs.is_empty())
+    }
+    fn collect_tabs(&self, out: &mut Vec<(u64, Tab)>) {
+        match &self.kind {
+            NodeKind::Leaf { tabs, .. } => {
+                for t in tabs {
+                    out.push((self.id, t.clone()));
+                }
+            }
+            NodeKind::Split { a, b, .. } => {
+                a.collect_tabs(out);
+                b.collect_tabs(out);
+            }
+        }
+    }
+    fn first_leaf(&self) -> u64 {
+        match &self.kind {
+            NodeKind::Leaf { .. } => self.id,
+            NodeKind::Split { a, .. } => a.first_leaf(),
+        }
+    }
+    fn top_leaves(&self, out: &mut Vec<u64>) {
+        match &self.kind {
+            NodeKind::Leaf { .. } => out.push(self.id),
+            NodeKind::Split { dir: Dir::Col, a, .. } => a.top_leaves(out),
+            NodeKind::Split { dir: Dir::Row, a, b, .. } => {
+                a.top_leaves(out);
+                b.top_leaves(out);
+            }
+        }
+    }
+    fn find_leaf_mut(&mut self, id: u64) -> Option<&mut Node> {
+        if self.id == id {
+            return Some(self);
+        }
+        match &mut self.kind {
+            NodeKind::Split { a, b, .. } => a.find_leaf_mut(id).or_else(|| b.find_leaf_mut(id)),
+            _ => None,
+        }
+    }
+    fn find_leaf(&self, id: u64) -> Option<&Node> {
+        if self.id == id {
+            return Some(self);
+        }
+        match &self.kind {
+            NodeKind::Split { a, b, .. } => a.find_leaf(id).or_else(|| b.find_leaf(id)),
+            _ => None,
+        }
+    }
+    fn leaf_of_tab(&self, tab: &Tab) -> Option<u64> {
+        match &self.kind {
+            NodeKind::Leaf { tabs, .. } => tabs.contains(tab).then_some(self.id),
+            NodeKind::Split { a, b, .. } => a.leaf_of_tab(tab).or_else(|| b.leaf_of_tab(tab)),
+        }
+    }
+    /// Remove a tab; collapse empty leaves. Returns true if found.
+    fn remove_tab(&mut self, tab: &Tab) -> bool {
+        match &mut self.kind {
+            NodeKind::Leaf { tabs, active } => {
+                if let Some(i) = tabs.iter().position(|t| t == tab) {
+                    tabs.remove(i);
+                    if *active >= tabs.len() && !tabs.is_empty() {
+                        *active = tabs.len() - 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            NodeKind::Split { a, b, .. } => {
+                let found = a.remove_tab(tab) || b.remove_tab(tab);
+                if found {
+                    if a.is_empty_leaf() {
+                        let keep = (**b).clone();
+                        *self = keep;
+                    } else if b.is_empty_leaf() {
+                        let keep = (**a).clone();
+                        *self = keep;
+                    }
+                }
+                found
+            }
+        }
+    }
+    fn retain_tabs(&mut self, keep: &dyn Fn(&Tab) -> bool) {
+        match &mut self.kind {
+            NodeKind::Leaf { tabs, active } => {
+                tabs.retain(keep);
+                if *active >= tabs.len() && !tabs.is_empty() {
+                    *active = tabs.len() - 1;
+                }
+            }
+            NodeKind::Split { a, b, .. } => {
+                a.retain_tabs(keep);
+                b.retain_tabs(keep);
+                if a.is_empty_leaf() {
+                    let keep_node = (**b).clone();
+                    *self = keep_node;
+                } else if b.is_empty_leaf() {
+                    let keep_node = (**a).clone();
+                    *self = keep_node;
+                }
+            }
+        }
+    }
+    fn max_id(&self) -> u64 {
+        match &self.kind {
+            NodeKind::Leaf { .. } => self.id,
+            NodeKind::Split { a, b, .. } => self.id.max(a.max_id()).max(b.max_id()),
+        }
+    }
+    fn active_tab(&self) -> Option<Tab> {
+        match &self.kind {
+            NodeKind::Leaf { tabs, active } => tabs.get(*active).cloned(),
+            _ => None,
+        }
+    }
+}
+
+fn default_layout() -> Node {
+    Node {
+        id: 1,
+        kind: NodeKind::Split {
+            dir: Dir::Col,
+            ratio: 0.7,
+            a: Box::new(Node::leaf(2, vec![Tab::Welcome])),
+            b: Box::new(Node::leaf(3, vec![Tab::Terminal(1)])),
+        },
+    }
+}
+
+const TAB_BAR_H: f32 = 36.0;
+const PILL_TOP: f32 = 4.0;
+const PILL_H: f32 = 26.0;
+const GAP: f32 = 6.0;
+const TRAFFIC_W: f32 = if MAC { 72.0 } else { 4.0 };
+const NAV_BTNS_W: f32 = 52.0;
+const FOOTER_H: f32 = 30.0;
+const SHOW_NAV_W: f32 = 98.0;
+
+fn toolbar_w(active: Option<&Tab>) -> f32 {
+    match active {
+        Some(Tab::Terminal(_)) => 52.0,
+        Some(_) => 28.0,
+        None => 0.0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone)]
+pub struct TabDrag(pub Tab);
+
+gpui::actions!(
+    slate_app,
+    [
+        AppGoToFile,
+        AppGoToSymbolWs,
+        AppGoToSymbolFile,
+        AppGoToLine,
+        AppGoToDef,
+        AppFindRefs,
+        AppFindInFiles,
+        AppShowFiles,
+        AppShowChanges,
+        AppToggleNav,
+        AppTogglePanel,
+        AppZoomIn,
+        AppZoomOut,
+        AppZoomReset,
+        AppSave,
+        AppSaveAll,
+        AppCloseTab,
+        AppOpenFolder,
+        AppNewTerminal,
+        AppFocusTerminal,
+        AppHistoryBack,
+        AppHistoryFwd,
+        AppQuit,
+        AppFindInFile,
+        AppFindReplace,
+        AppCmdPalette,
+    ]
+);
+
+pub struct MenuState {
+    pos: Point<Pixels>,
+    items: Vec<(String, MenuAction)>,
+    height: Option<f32>,
+}
+
+#[derive(Clone)]
+enum MenuAction {
+    SplitRight(u64),
+    SplitDown(u64),
+    CloseOthers(u64),
+    CloseAll(u64),
+    Reveal(PathBuf),
+    CopyPath(PathBuf),
+    CopyRel(PathBuf),
+    SplitTerminal(u64),
+    KillTerminal(u32),
+    HidePanel,
+    SetTheme(String),
+    Palette,
+    ZoomIn,
+    ZoomOut,
+    ResetLayout,
+    TogglePanel,
+    HideNav,
+    ToggleMinimap,
+    OpenDiff(usize),
+    OpenInEditor { rel: String, line: usize },
+    ToggleViewed(usize),
+}
+
+struct DragSplit {
+    id: u64,
+    container: Bounds<Pixels>,
+}
+
+pub struct AppView {
+    root: PathBuf,
+    syntax: Arc<Syntax>,
+    theme: Theme,
+    settings: Settings,
+    docs: HashMap<PathBuf, Entity<EditorView>>,
+    terms: HashMap<u32, Entity<TermView>>,
+    term_errors: HashMap<u32, String>,
+    layout: Node,
+    next_id: u64,
+    files: Arc<Vec<String>>,
+    files_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    index: Index,
+    index_ready: bool,
+    index_rx: Option<Receiver<Result<Index, String>>>,
+    index_time: Option<Duration>,
+    index_started: Instant,
+    pub(crate) tree: FileTree,
+    outline: Outline,
+    pub(crate) search: Search,
+    pub(crate) review: Review,
+    pub(crate) palette: Palette,
+    active_doc: Option<PathBuf>,
+    focused_leaf: Option<u64>,
+    focus_editor: Option<PathBuf>,
+    focus_term: Option<u32>,
+    back: Vec<Loc>,
+    fwd: Vec<Loc>,
+    recent: Vec<String>,
+    status: Option<(String, Instant)>,
+    layout_file: PathBuf,
+    last_layout: String,
+    last_save_check: Instant,
+    last_disk_check: Instant,
+    last_focus_refresh: Instant,
+    last_files_reload: Instant,
+    confirm_close: Option<PathBuf>,
+    confirm_quit: bool,
+    allow_quit: bool,
+    nav_visible: bool,
+    nav_width: f32,
+    dragging_nav: bool,
+    view: View,
+    hidden_panel: Vec<Tab>,
+    no_folder: bool,
+    menu: Option<MenuState>,
+    dragging_split: Option<DragSplit>,
+    dragging_tab: Option<Tab>,
+    hover_edge: Option<(u64, Edge)>,
+    split_bounds: HashMap<u64, Bounds<Pixels>>,
+    leaf_bounds: HashMap<u64, Bounds<Pixels>>,
+    review_focus: gpui::FocusHandle,
+    root_focus: gpui::FocusHandle,
+    focus_lost_registered: bool,
+    base_synced: bool,
+    cached_syms: Arc<Vec<crate::symbols::Symbol>>,
+    cached_sym_line: usize,
+    was_active: bool,
+    _subs: Vec<Subscription>,
+    _ticker: Task<()>,
+}
+
+pub(crate) fn config_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if MAC {
+        home.join("Library/Application Support/slate")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("slate")
+    }
+}
+
+fn hash_path(p: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+impl AppView {
+    pub fn new(root: PathBuf, open: Option<PathBuf>, base: Option<String>, no_folder: bool, cx: &mut Context<Self>) -> AppView {
+        let cfg = config_dir();
+        let settings: Settings = std::fs::read_to_string(cfg.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let syntax = Syntax::new(&settings.theme);
+        let theme = Theme::for_background(syntax.background());
+        let layout_file = cfg.join("layouts").join(format!("v3-{}.json", hash_path(&root)));
+        let mut layout: Node = std::fs::read_to_string(&layout_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(default_layout);
+        layout.retain_tabs(&|t| match t {
+            Tab::Editor(p) => p.is_file(),
+            _ => true,
+        });
+        let mut all = vec![];
+        layout.collect_tabs(&mut all);
+        if all.is_empty() {
+            layout = default_layout();
+        }
+        let next_id = layout.max_id() + 1;
+        let theme0 = theme.clone();
+        let palette = Palette::new(cx);
+        palette.style_input(&theme0, cx);
+        let search = Search::new(&root, cx);
+        search.style_input(&theme0, cx);
+        let review = Review::new(&root, base, syntax.clone(), cx);
+        review.style_base_input(&theme0, cx);
+        let review_focus = cx.focus_handle();
+        let root_focus = cx.focus_handle();
+
+        let mut app = AppView {
+            tree: FileTree::new(&root),
+            outline: Outline::default(),
+            search,
+            review,
+            palette,
+            root,
+            syntax,
+            theme,
+            settings,
+            docs: HashMap::new(),
+            terms: HashMap::new(),
+            term_errors: HashMap::new(),
+            layout,
+            next_id,
+            files: Arc::new(vec![]),
+            files_rx: None,
+            index: Index::default(),
+            index_ready: false,
+            index_rx: None,
+            index_time: None,
+            index_started: Instant::now(),
+            active_doc: None,
+            focused_leaf: None,
+            focus_editor: None,
+            focus_term: None,
+            back: vec![],
+            fwd: vec![],
+            recent: vec![],
+            status: None,
+            layout_file,
+            last_layout: String::new(),
+            last_save_check: Instant::now(),
+            last_disk_check: Instant::now(),
+            last_focus_refresh: Instant::now(),
+            last_files_reload: Instant::now(),
+            confirm_close: None,
+            confirm_quit: false,
+            allow_quit: false,
+            nav_visible: true,
+            nav_width: 300.0,
+            dragging_nav: false,
+            view: View::Explorer,
+            hidden_panel: vec![],
+            menu: None,
+            dragging_split: None,
+            dragging_tab: None,
+            hover_edge: None,
+            split_bounds: HashMap::new(),
+            leaf_bounds: HashMap::new(),
+            review_focus,
+            root_focus,
+            focus_lost_registered: false,
+            base_synced: false,
+            cached_syms: Arc::new(vec![]),
+            cached_sym_line: 0,
+            was_active: true,
+            no_folder,
+            _subs: vec![],
+            _ticker: Task::ready(()),
+        };
+        // subscriptions: palette input
+        {
+            let input = app.palette.input.clone();
+            let sub = cx.subscribe(&input, |a: &mut AppView, _, ev, cx| match ev {
+                InputEvent::Enter => a.palette_choose_selected(cx),
+                InputEvent::Escape => {
+                    a.palette.close();
+                    cx.notify();
+                }
+                InputEvent::Changed => cx.notify(),
+            });
+            app._subs.push(sub);
+        }
+        {
+            let input = app.search.input.clone();
+            let sub = cx.subscribe(&input, |a: &mut AppView, _, ev, cx| match ev {
+                InputEvent::Enter => {
+                    let q = a.search.query(cx);
+                    a.search.run(&q, a.search.word_flag());
+                    cx.notify();
+                }
+                InputEvent::Changed => {
+                    a.search.on_input_changed();
+                    cx.notify();
+                }
+                InputEvent::Escape => {}
+            });
+            app._subs.push(sub);
+        }
+        // initial editor for the active doc slot
+        let mut all = vec![];
+        app.layout.collect_tabs(&mut all);
+        app.active_doc = all.iter().find_map(|(_, t)| if let Tab::Editor(p) = t { Some(p.clone()) } else { None });
+        app.reload_files();
+        app.reindex();
+        if let Some(p) = open {
+            app.open(&p, None, 0, false, cx);
+        }
+        // ticker: pumps background channels, disk checks, persistence, terminals
+        app._ticker = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            if this.update(cx, |a, cx| a.tick(cx)).is_err() {
+                break;
+            }
+        });
+        app
+    }
+
+    fn root_name(&self) -> String {
+        if self.no_folder {
+            return "No Folder Opened".into();
+        }
+        self.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.root.display().to_string())
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.root).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string_lossy().to_string())
+    }
+
+    fn set_status(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), Instant::now()));
+    }
+
+    fn reload_files(&mut self) {
+        if self.no_folder {
+            return;
+        }
+        let (tx, rx) = channel();
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(symbols::list_files(&root));
+        });
+        self.files_rx = Some(rx);
+    }
+
+    fn reindex(&mut self) {
+        if self.no_folder {
+            return;
+        }
+        let (tx, rx) = channel();
+        let root = self.root.clone();
+        self.index_started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(symbols::index_workspace(&root));
+        });
+        self.index_rx = Some(rx);
+    }
+
+    /// Returns true if anything changed (caller should repaint).
+    fn pump(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.files_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.files_rx = None;
+            changed = true;
+            match r {
+                Ok(f) => {
+                    self.files = Arc::new(f);
+                    self.tree.set_files(self.files.clone());
+                }
+                Err(e) => self.set_status(e),
+            }
+        }
+        if let Some(rx) = &self.index_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.index_rx = None;
+            changed = true;
+            match r {
+                Ok(mut idx) => {
+                    for (path, entity) in &self.docs {
+                        let dirty = entity.read(cx).doc.dirty();
+                        if dirty {
+                            let rel = entity.read(cx).doc.rel.clone();
+                            let syms = doc_symbols(&entity.read(cx).doc);
+                            idx.replace_file(&rel, syms);
+                            let _ = path;
+                        }
+                    }
+                    self.index = idx;
+                    self.index_ready = true;
+                    self.index_time = Some(self.index_started.elapsed());
+                }
+                Err(e) => self.set_status(e),
+            }
+        }
+        if self.review.pump() {
+            changed = true;
+        }
+        if self.search.pump() {
+            changed = true;
+        }
+        if self.search.sync_query(cx) {
+            changed = true;
+        }
+        // terminal output wakes its pane via the ticker; also pump here
+        for entity in self.terms.values() {
+            if entity.read(cx).pane.has_pending() {
+                let _ = entity.update(cx, |v, cx| {
+                    v.pane.pump(cx);
+                    cx.notify();
+                });
+            }
+        }
+        changed
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.pump(cx);
+        // window activation refresh (Finder-launch / focus regain)
+        let active = cx.active_window().and_then(|h| h.update(cx, |_, window, _| window.is_window_active()).ok()).unwrap_or(false);
+        if active && !self.was_active && self.last_focus_refresh.elapsed() > Duration::from_secs(3) {
+            self.last_focus_refresh = Instant::now();
+            self.reload_files();
+            self.reindex();
+            self.review.refresh();
+            changed = true;
+        }
+        self.was_active = active;
+        if self.last_disk_check.elapsed() > Duration::from_secs(1) {
+            self.last_disk_check = Instant::now();
+            let mut reloaded = vec![];
+            for entity in self.docs.values() {
+                let r = entity.update(cx, |v, cx| {
+                    if v.doc.check_disk() {
+                        cx.emit(crate::editor::EditorEvent::Changed);
+                        cx.notify();
+                        Some(v.doc.rel.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(rel) = r {
+                    reloaded.push(rel);
+                }
+            }
+            for r in reloaded {
+                self.set_status(format!("Reloaded {r} (changed on disk)"));
+            }
+            changed = true;
+        }
+        // outline cache for the active doc
+        if let Some(p) = self.active_doc.clone()
+            && let Some(entity) = self.docs.get(&p).cloned()
+        {
+            let (syms, line) = entity.update(cx, |v, _| (v.doc.symbols(), v.doc.line_col().0));
+            if !Arc::ptr_eq(&syms, &self.cached_syms) || line != self.cached_sym_line {
+                self.cached_syms = syms;
+                self.cached_sym_line = line;
+                changed = true;
+            }
+        }
+        if let Some((_, t)) = &self.status
+            && t.elapsed() > Duration::from_millis(4100)
+        {
+            self.status = None;
+            changed = true;
+        }
+        self.persist_layout(false);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    // ── layout helpers ────────────────────────────────────────────────────────────
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn all_tabs(&self) -> Vec<(u64, Tab)> {
+        let mut v = vec![];
+        self.layout.collect_tabs(&mut v);
+        v
+    }
+
+    fn focus_tab(&mut self, tab: &Tab) -> bool {
+        if let Some(leaf_id) = self.layout.leaf_of_tab(tab) {
+            if let Some(leaf) = self.layout.find_leaf_mut(leaf_id)
+                && let NodeKind::Leaf { tabs, active } = &mut leaf.kind
+                && let Some(i) = tabs.iter().position(|t| t == tab)
+            {
+                *active = i;
+            }
+            self.focused_leaf = Some(leaf_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn editor_leaf(&self) -> Option<u64> {
+        if let Some(p) = &self.active_doc
+            && let Some(id) = self.layout.leaf_of_tab(&Tab::Editor(p.clone()))
+        {
+            return Some(id);
+        }
+        let mut all = vec![];
+        self.layout.collect_tabs(&mut all);
+        // first leaf holding a main tab: approximate with first such tab's leaf
+        all.iter()
+            .find(|(_, t)| matches!(t, Tab::Editor(_) | Tab::Welcome | Tab::Review))
+            .map(|(id, _)| *id)
+    }
+
+    fn terminal_leaf(&self) -> Option<u64> {
+        self.all_tabs().into_iter().find(|(_, t)| matches!(t, Tab::Terminal(_))).map(|(id, _)| id)
+    }
+
+    fn add_tab_near(&mut self, tab: Tab, leaf: Option<u64>) {
+        let target = leaf.or_else(|| Some(self.layout.first_leaf()));
+        if let Some(id) = target
+            && let Some(leaf_node) = self.layout.find_leaf_mut(id)
+            && let NodeKind::Leaf { tabs, active } = &mut leaf_node.kind
+        {
+            tabs.push(tab.clone());
+            *active = tabs.len() - 1;
+        }
+        self.focus_tab(&tab);
+    }
+
+    fn current_loc(&self, cx: &GpuiApp) -> Option<Loc> {
+        let p = self.active_doc.as_ref()?;
+        let entity = self.docs.get(p)?;
+        let d = &entity.read(cx).doc;
+        let (line, col) = d.line_col();
+        Some(Loc { path: p.clone(), line, col })
+    }
+
+    pub fn open_path(&mut self, path: &Path, line: Option<usize>, col: usize, record: bool, cx: &mut Context<Self>) {
+        self.open(path, line, col, record, cx);
+    }
+
+    fn open(&mut self, path: &Path, line: Option<usize>, col: usize, record: bool, cx: &mut Context<Self>) {
+        let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        if path.is_dir() {
+            return;
+        }
+        if record
+            && let Some(l) = self.current_loc(cx)
+            && (l.path != path || Some(l.line) != line)
+        {
+            self.back.push(l);
+            if self.back.len() > 100 {
+                self.back.remove(0);
+            }
+            self.fwd.clear();
+        }
+        let rel = self.rel(&path);
+        self.ensure_editor(&path, cx);
+        let tab = Tab::Editor(path.clone());
+        if !self.focus_tab(&tab) {
+            match self.editor_leaf() {
+                Some(l) => self.add_tab_near(tab, Some(l)),
+                None => {
+                    // split a new group above the root
+                    let new_id = self.alloc_id();
+                    let old = std::mem::replace(&mut self.layout, Node::leaf(new_id, vec![tab.clone()]));
+                    old.id;
+                    self.layout = Node {
+                        id: self.alloc_id(),
+                        kind: NodeKind::Split { dir: Dir::Col, ratio: 0.7, a: Box::new(self.layout.clone()), b: Box::new(old) },
+                    };
+                    self.focus_tab(&tab);
+                }
+            }
+            if self.layout.leaf_of_tab(&Tab::Welcome).is_some() {
+                self.layout.remove_tab(&Tab::Welcome);
+                self.focus_tab(&Tab::Editor(path.clone()));
+            }
+        }
+        if let Some(l) = line
+            && let Some(entity) = self.docs.get(&path).cloned()
+        {
+            let _ = entity.update(cx, |v, cx| {
+                v.doc.goto(l, col);
+                cx.notify();
+            });
+        }
+        self.active_doc = Some(path.clone());
+        self.focus_editor = Some(path.clone());
+        push_recent(&mut self.recent, &rel);
+        cx.notify();
+    }
+
+    fn ensure_editor(&mut self, path: &Path, cx: &mut Context<Self>) -> Entity<EditorView> {
+        if let Some(e) = self.docs.get(path) {
+            return e.clone();
+        }
+        let rel = self.rel(path);
+        let doc = Doc::open(path, rel);
+        let entity = cx.new(|cx| EditorView::new(doc, cx));
+        let p = path.to_path_buf();
+        let sub = cx.subscribe(&entity, move |a: &mut AppView, _, ev, cx| match ev {
+            EditorEvent::GotoDefinition(w) => {
+                let w = w.clone();
+                a.goto_definition(&w, cx);
+            }
+            EditorEvent::FindRefs(w) => {
+                let w = w.clone();
+                a.find_references(&w);
+                cx.notify();
+            }
+            EditorEvent::Changed => {
+                let _ = p;
+                cx.notify();
+            }
+        });
+        self._subs.push(sub);
+        self.docs.insert(path.to_path_buf(), entity.clone());
+        entity
+    }
+
+    fn ensure_term(&mut self, n: u32, cx: &mut Context<Self>) -> Option<Entity<TermView>> {
+        if let Some(e) = self.terms.get(&n) {
+            return Some(e.clone());
+        }
+        if self.term_errors.contains_key(&n) {
+            return None;
+        }
+        match crate::terminal::TermPane::spawn(&self.root.clone()) {
+            Ok(pane) => {
+                let e = cx.new(|cx| TermView::new(pane, cx));
+                self.terms.insert(n, e.clone());
+                Some(e)
+            }
+            Err(err) => {
+                self.term_errors.insert(n, err);
+                None
+            }
+        }
+    }
+
+    fn go_history(&mut self, back: bool, cx: &mut Context<Self>) {
+        let loc = if back { self.back.pop() } else { self.fwd.pop() };
+        let Some(loc) = loc else { return };
+        if let Some(cur) = self.current_loc(cx) {
+            if back {
+                self.fwd.push(cur);
+            } else {
+                self.back.push(cur);
+            }
+        }
+        self.open(&loc.path, Some(loc.line), loc.col, false, cx);
+    }
+
+    fn goto_definition(&mut self, word: &str, cx: &mut Context<Self>) {
+        let from_rel = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).map(|e| e.read(cx).doc.rel.clone());
+        let mut defs = self.index.definitions(word, from_rel.as_deref());
+        if let Some(entity) = self.active_doc.clone().and_then(|p| self.docs.get(&p).cloned()) {
+            let (rel, syms, cur_line) = {
+                let d = &entity.read(cx).doc;
+                (d.rel.clone(), doc_symbols(d), d.line_col().0)
+            };
+            defs.retain(|s| *s.path != *rel);
+            let mut here: Vec<_> = syms.into_iter().filter(|s| &*s.name == word).collect();
+            if here.iter().any(|s| s.kind != symbols::Kind::Impl) || !defs.is_empty() {
+                here.retain(|s| s.kind != symbols::Kind::Impl);
+            }
+            here.extend(defs);
+            defs = here;
+            if defs.len() > 1 {
+                defs.retain(|s| !(*s.path == *rel && s.line as usize == cur_line));
+            }
+        }
+        match defs.len() {
+            0 => {
+                self.set_status(format!("No definition found for ‘{word}’ — showing references"));
+                self.find_references(word);
+            }
+            1 => {
+                let s = &defs[0];
+                let p = self.root.join(&*s.path);
+                self.open(&p, Some(s.line as usize), s.col as usize, true, cx);
+            }
+            _ => self.palette.show_defs(word.to_string(), defs, cx),
+        }
+        cx.notify();
+    }
+
+    fn find_references(&mut self, word: &str) {
+        self.search.run(word, true);
+        self.show_view(View::Search);
+        self.search.focus_pending = true;
+    }
+
+    fn show_view(&mut self, v: View) {
+        self.view = v;
+        self.nav_visible = true;
+    }
+
+    fn next_term_id(&self) -> u32 {
+        let mut ids: Vec<u32> = self.all_tabs().iter().filter_map(|(_, t)| if let Tab::Terminal(n) = t { Some(*n) } else { None }).collect();
+        ids.extend(self.hidden_panel.iter().filter_map(|t| if let Tab::Terminal(n) = t { Some(*n) } else { None }));
+        ids.extend(self.terms.keys().copied());
+        ids.into_iter().max().unwrap_or(0) + 1
+    }
+
+    fn new_terminal(&mut self, cx: &mut Context<Self>) {
+        if !self.hidden_panel.is_empty() {
+            self.toggle_panel(cx);
+        }
+        let n = self.next_term_id();
+        self.ensure_term(n, cx);
+        let tab = Tab::Terminal(n);
+        match self.terminal_leaf() {
+            Some(l) => self.add_tab_near(tab, Some(l)),
+            None => {
+                let new_id = self.alloc_id();
+                let old = std::mem::replace(&mut self.layout, Node::leaf(new_id, vec![tab.clone()]));
+                self.layout = Node {
+                    id: self.alloc_id(),
+                    kind: NodeKind::Split { dir: Dir::Col, ratio: 0.7, a: Box::new(old), b: Box::new(self.layout.clone()) },
+                };
+                self.focus_tab(&tab);
+            }
+        }
+        self.focus_term = Some(n);
+        cx.notify();
+    }
+
+    fn panel_visible(&self) -> bool {
+        self.terminal_leaf().is_some()
+    }
+
+    /// Cmd+J: hide the terminal panel (shells keep running) or bring it back.
+    fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel_visible() {
+            let tabs: Vec<Tab> = self.all_tabs().into_iter().filter(|(_, t)| matches!(t, Tab::Terminal(_))).map(|(_, t)| t).collect();
+            for t in &tabs {
+                self.layout.remove_tab(t);
+            }
+            self.hidden_panel = tabs;
+            if let Some(p) = self.active_doc.clone() {
+                self.focus_tab(&Tab::Editor(p.clone()));
+                self.focus_editor = Some(p);
+            }
+        } else if self.hidden_panel.is_empty() {
+            self.new_terminal(cx);
+            return;
+        } else {
+            let tabs = std::mem::take(&mut self.hidden_panel);
+            let first = tabs[0].clone();
+            let new_id = self.alloc_id();
+            let old = std::mem::replace(&mut self.layout, Node::leaf(new_id, tabs));
+            self.layout = Node {
+                id: self.alloc_id(),
+                kind: NodeKind::Split { dir: Dir::Col, ratio: 0.7, a: Box::new(old), b: Box::new(self.layout.clone()) },
+            };
+            self.focus_tab(&first);
+            if let Tab::Terminal(n) = first {
+                self.focus_term = Some(n);
+            }
+        }
+        cx.notify();
+    }
+
+    fn focus_terminal(&mut self, cx: &mut Context<Self>) {
+        if !self.hidden_panel.is_empty() {
+            self.toggle_panel(cx);
+            return;
+        }
+        let t = self.all_tabs().into_iter().find_map(|(_, tab)| if let Tab::Terminal(n) = tab { Some(n) } else { None });
+        match t {
+            Some(n) => {
+                self.focus_tab(&Tab::Terminal(n));
+                self.focus_term = Some(n);
+            }
+            None => self.new_terminal(cx),
+        }
+        cx.notify();
+    }
+
+    fn save(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(entity) = self.docs.get(path).cloned() else { return };
+        let result = entity.update(cx, |v, cx| {
+            let r = v.doc.save();
+            cx.notify();
+            r
+        });
+        match result {
+            Ok(()) => {
+                let rel = entity.read(cx).doc.rel.clone();
+                let syms = doc_symbols(&entity.read(cx).doc);
+                self.index.replace_file(&rel, syms);
+                self.set_status(format!("Saved {rel}"));
+                self.review.file_saved();
+                if !self.files.iter().any(|f| *f == rel) {
+                    let mut f = (*self.files).clone();
+                    f.push(rel);
+                    f.sort_by_key(|a| a.to_lowercase());
+                    self.files = Arc::new(f);
+                    self.tree.set_files(self.files.clone());
+                }
+            }
+            Err(e) => self.set_status(format!("Save failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        let dirty: Vec<PathBuf> = self
+            .docs
+            .iter()
+            .filter(|(_, e)| e.read(cx).doc.dirty())
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in dirty {
+            self.save(&p, cx);
+        }
+    }
+
+    fn forget_tab(&mut self, tab: &Tab) {
+        match tab {
+            Tab::Editor(p) => {
+                self.docs.remove(p);
+                if self.active_doc.as_ref() == Some(p) {
+                    self.active_doc = self.all_tabs().into_iter().find_map(|(_, t)| if let Tab::Editor(p) = t { Some(p) } else { None });
+                }
+            }
+            Tab::Terminal(n) => {
+                self.terms.remove(n);
+                self.term_errors.remove(n);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_font(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.settings.font_size = size.clamp(9.0, 32.0);
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn save_settings(&self) {
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&self.settings).unwrap_or_default());
+    }
+
+    fn set_theme(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.settings.theme = name.to_string();
+        self.syntax = Syntax::new(name);
+        self.theme = Theme::for_background(self.syntax.background());
+        for entity in self.docs.values() {
+            let _ = entity.update(cx, |v, cx| {
+                v.doc.hl.reset();
+                cx.notify();
+            });
+        }
+        self.review = Review::new(&self.root, None, self.syntax.clone(), cx);
+        self.base_synced = false;
+        let th = self.theme.clone();
+        self.palette.style_input(&th, cx);
+        self.search.style_input(&th, cx);
+        self.review.style_base_input(&th, cx);
+        for entity in self.docs.values() {
+            let th2 = th.clone();
+            let _ = entity.update(cx, |v, cx| v.style_find_inputs(&th2, cx));
+        }
+        self.save_settings();
+        self.set_status(format!("Color theme: {name}"));
+        cx.notify();
+    }
+
+    fn run_command(&mut self, name: &str, cx: &mut Context<Self>) {
+        match name {
+            "Go to File" => self.open_palette("", cx),
+            "Go to Symbol in Workspace" => self.open_palette("#", cx),
+            "Go to Symbol in Editor" => self.open_file_symbols(cx),
+            "Go to Line" => self.open_goto_line(cx),
+            "Go to Definition" | "Find References" => {
+                let w = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor));
+                if let Some(w) = w {
+                    if name == "Go to Definition" {
+                        self.goto_definition(&w, cx);
+                    } else {
+                        self.find_references(&w);
+                    }
+                }
+            }
+            "Go Back" => self.go_history(true, cx),
+            "Go Forward" => self.go_history(false, cx),
+            "Search: Find in Files" => self.focus_search(cx),
+            "View: Show Files" => self.show_view(View::Explorer),
+            "View: Show Changes" => self.show_view(View::Scm),
+            "View: Toggle Navigator" => self.nav_visible = !self.nav_visible,
+            "View: Toggle Terminal Panel" => self.toggle_panel(cx),
+            "View: Toggle Minimap" => {
+                self.settings.minimap = !self.settings.minimap;
+                self.save_settings();
+            }
+            "View: Show Outline" => self.show_view(View::Outline),
+            "Terminal: New Terminal" => self.new_terminal(cx),
+            "Terminal: Focus Terminal" => self.focus_terminal(cx),
+            "Review: Open Changes" => self.show_review(cx),
+            "File: Save" => {
+                if let Some(p) = self.active_doc.clone() {
+                    self.save(&p, cx);
+                }
+            }
+            "File: Save All" => self.save_all(cx),
+            "View: Close Editor" => {
+                if let Some(leaf) = self.focused_leaf {
+                    if let Some(t) = self.layout.find_leaf(leaf).and_then(|l| l.active_tab()) {
+                        self.close_tab_cx(&t, cx);
+                    }
+                } else if let Some(p) = self.active_doc.clone() {
+                    self.close_tab_cx(&Tab::Editor(p), cx);
+                }
+            }
+            "Symbols: Reindex Workspace" => self.reindex(),
+            "Git: Refresh" => self.review.refresh(),
+            "View: Zoom In (editor font)" => self.set_font(self.settings.font_size + 1.0, cx),
+            "View: Zoom Out (editor font)" => self.set_font(self.settings.font_size - 1.0, cx),
+            "View: Reset Zoom" => self.set_font(13.5, cx),
+            "View: Reset Layout" => self.reset_layout(cx),
+            "File: Open Folder…" => self.prompt_open_folder(cx),
+            "Shell Command: Install 'slate' Command in PATH" => match crate::platform::install_cli() {
+                Ok(p) => self.set_status(format!("Installed {} — run `slate .` in any folder", p.display())),
+                Err(e) => self.set_status(format!("Couldn't install shell command: {e}")),
+            },
+            "Preferences: Next Color Theme" => {
+                let names = Syntax::theme_names();
+                let i = names.iter().position(|n| *n == self.settings.theme).map(|i| (i + 1) % names.len()).unwrap_or(0);
+                let n = names[i].clone();
+                self.set_theme(&n, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn close_tab_cx(&mut self, tab: &Tab, cx: &mut Context<Self>) {
+        if let Tab::Editor(p) = tab
+            && let Some(e) = self.docs.get(p)
+            && e.read(cx).doc.dirty()
+        {
+            self.confirm_close = Some(p.clone());
+            cx.notify();
+            return;
+        }
+        self.layout.remove_tab(tab);
+        self.forget_tab(tab);
+        cx.notify();
+    }
+
+    fn reset_layout(&mut self, cx: &mut Context<Self>) {
+        let editors: Vec<Tab> = self.all_tabs().into_iter().filter(|(_, t)| matches!(t, Tab::Editor(_) | Tab::Review)).map(|(_, t)| t).collect();
+        let mut terms: Vec<Tab> = self.all_tabs().into_iter().filter(|(_, t)| matches!(t, Tab::Terminal(_))).map(|(_, t)| t).collect();
+        terms.append(&mut self.hidden_panel);
+        self.hidden_panel.clear();
+        if terms.is_empty() {
+            terms.push(Tab::Terminal(self.next_term_id()));
+        }
+        let a_id = self.alloc_id();
+        let b_id = self.alloc_id();
+        let root_id = self.alloc_id();
+        self.layout = Node {
+            id: root_id,
+            kind: NodeKind::Split {
+                dir: Dir::Col,
+                ratio: 0.7,
+                a: Box::new(Node::leaf(a_id, if editors.is_empty() { vec![Tab::Welcome] } else { editors })),
+                b: Box::new(Node::leaf(b_id, terms)),
+            },
+        };
+        if let Some(p) = self.active_doc.clone() {
+            self.focus_tab(&Tab::Editor(p));
+        }
+        cx.notify();
+    }
+
+    fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open Folder".into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                for p in paths {
+                    let _ = this.update(cx, |a, cx| a.open_folder_path(&p, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_folder_path(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        match crate::platform::open_window(dir) {
+            Ok(()) if self.no_folder => {
+                self.allow_quit = true;
+                close_self_window(cx);
+            }
+            Ok(()) => {}
+            Err(e) => self.set_status(format!("Couldn't open {}: {e}", dir.display())),
+        }
+        cx.notify();
+    }
+
+    fn open_palette(&mut self, prefix: &str, cx: &mut Context<Self>) {
+        if self.last_files_reload.elapsed() > Duration::from_secs(2) && self.files_rx.is_none() {
+            self.last_files_reload = Instant::now();
+            self.reload_files();
+        }
+        if prefix == "#" && self.index_rx.is_none() && self.index_started.elapsed() > Duration::from_secs(15) {
+            self.reindex();
+        }
+        self.palette.show_with(prefix, cx);
+        cx.notify();
+    }
+
+    fn open_file_symbols(&mut self, cx: &mut Context<Self>) {
+        let syms = self
+            .active_doc
+            .as_ref()
+            .and_then(|p| self.docs.get(p))
+            .map(|e| (*e.read(cx).doc.syms.1).clone())
+            .unwrap_or_default();
+        // syms cache may be stale; refresh via symbols()
+        let syms = self
+            .active_doc
+            .as_ref()
+            .and_then(|p| self.docs.get(p).cloned())
+            .map(|e| e.update(cx, |v, _| v.doc.symbols()))
+            .map(|a| (*a).clone())
+            .unwrap_or(syms);
+        self.palette.file_syms = syms;
+        self.palette.show_with("@", cx);
+        cx.notify();
+    }
+
+    fn open_goto_line(&mut self, cx: &mut Context<Self>) {
+        self.palette.line_count = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).map(|e| e.read(cx).doc.rope.len_lines()).unwrap_or(0);
+        self.palette.show_with(":", cx);
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, cx: &mut Context<Self>) {
+        let sel = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.selected_text()).filter(|s| !s.contains('\n'));
+        if let Some(s) = sel {
+            self.search.set_query(&s, cx);
+        }
+        self.search.focus_pending = true;
+        self.show_view(View::Search);
+        cx.notify();
+    }
+
+    fn show_review(&mut self, cx: &mut Context<Self>) {
+        if !self.focus_tab(&Tab::Review) {
+            let leaf = self.editor_leaf();
+            self.add_tab_near(Tab::Review, leaf);
+        }
+        self.focus_review(cx);
+        cx.notify();
+    }
+
+    fn focus_review(&self, cx: &mut Context<Self>) {
+        if let Some(h) = cx.active_window() {
+            let fh = self.review_focus.clone();
+            let _ = h.update(cx, |_, window, cx| window.focus(&fh, cx));
+        }
+    }
+
+    pub fn apply_review_base(&mut self, cx: &mut Context<Self>) {
+        self.review.apply_base(cx);
+        self.base_synced = false;
+        cx.notify();
+    }
+
+    pub fn review_title_action(&mut self, salt: u32, i: usize, cx: &mut Context<Self>) {
+        if salt == 1 {
+            match i {
+                0 => {
+                    if let Some(first) = self.review.first_entry() {
+                        self.apply_review_action(ReviewAction::OpenDiff(first), cx);
+                    }
+                }
+                1 => self.review.toggle_all_dirs(),
+                2 => self.review.refresh(),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn handle_panel_action(&mut self, action: PanelAction, cx: &mut Context<Self>) {
+        match action {
+            PanelAction::Open { path, line, col } => self.open(&path, line, col, true, cx),
+        }
+    }
+
+    pub fn apply_review_action(&mut self, action: ReviewAction, cx: &mut Context<Self>) {
+        match action {
+            ReviewAction::OpenDiff(i) => {
+                self.review.open(i, false);
+                self.show_review(cx);
+            }
+            ReviewAction::OpenInEditor { rel, line } => {
+                let top = self.review.repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| self.root.clone());
+                self.open(&top.join(rel), Some(line), 0, true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn palette_choose_at(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.palette.selected = i;
+        self.palette_choose_selected(cx);
+    }
+
+    pub fn palette_choose_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.palette.chosen() else { return };
+        self.palette.close();
+        match target {
+            Target::File(f) => self.open(&self.root.join(f), None, 0, true, cx),
+            Target::FileLine(f, l) => self.open(&self.root.join(f), Some(l), 0, true, cx),
+            Target::Sym(s) => self.open(&self.root.join(&*s.path), Some(s.line as usize), s.col as usize, true, cx),
+            Target::Line(l) => {
+                if let Some(p) = self.active_doc.clone() {
+                    self.open(&p, Some(l), 0, true, cx);
+                }
+            }
+            Target::Cmd(i) => {
+                if let Some(&(name, _)) = COMMANDS.get(i) {
+                    self.run_command(name, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn persist_layout(&mut self, force: bool) {
+        if !force && self.last_save_check.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.last_save_check = Instant::now();
+        let Ok(s) = serde_json::to_string(&self.layout) else { return };
+        if s != self.last_layout {
+            if let Some(dir) = self.layout_file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&self.layout_file, &s);
+            self.last_layout = s;
+        }
+    }
+
+    /// Window-close gate for main.rs (returns false to veto the close).
+    pub fn request_close_pub(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.request_close(window, cx)
+    }
+
+    /// Window-close gate: returns false to veto the close (unsaved changes).
+    fn request_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.allow_quit {
+            return true;
+        }
+        let any_dirty = self.docs.values().any(|e| e.read(cx).doc.dirty());
+        if any_dirty {
+            self.confirm_quit = true;
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.request_close(window, cx) {
+            return;
+        }
+        window.remove_window();
+    }
+
+    // ── menus ─────────────────────────────────────────────────────────────────────
+
+    fn open_menu(&mut self, pos: Point<Pixels>, items: Vec<(String, MenuAction)>, height: Option<f32>, cx: &mut Context<Self>) {
+        self.menu = Some(MenuState { pos, items, height });
+        cx.notify();
+    }
+
+    fn group_menu_items(&self, leaf_id: u64) -> Vec<(String, MenuAction)> {
+        let active = self.layout.find_leaf(leaf_id).and_then(|l| l.active_tab());
+        match active {
+            Some(Tab::Terminal(n)) => vec![
+                ("Split Terminal".into(), MenuAction::SplitTerminal(leaf_id)),
+                ("Kill Terminal".into(), MenuAction::KillTerminal(n)),
+                ("—".into(), MenuAction::HidePanel),
+                (format!("Hide Terminal Panel   {}", key_label("⌘J")), MenuAction::HidePanel),
+            ],
+            Some(active) => {
+                let mut v = vec![
+                    ("Split Right".into(), MenuAction::SplitRight(leaf_id)),
+                    ("Split Down".into(), MenuAction::SplitDown(leaf_id)),
+                    ("—".into(), MenuAction::HidePanel),
+                    ("Close Others".into(), MenuAction::CloseOthers(leaf_id)),
+                    ("Close All".into(), MenuAction::CloseAll(leaf_id)),
+                ];
+                if let Tab::Editor(p) = active {
+                    v.push(("Reveal in Files".into(), MenuAction::Reveal(p.clone())));
+                }
+                v
+            }
+            None => vec![],
+        }
+    }
+
+    fn tab_menu_items(&self, tab: &Tab, leaf_id: u64) -> Vec<(String, MenuAction)> {
+        let mut v = vec![];
+        if let Tab::Editor(p) = tab {
+            v.push(("Copy Path".into(), MenuAction::CopyPath(p.clone())));
+            v.push(("Copy Relative Path".into(), MenuAction::CopyRel(p.clone())));
+            v.push(("Reveal in Files".into(), MenuAction::Reveal(p.clone())));
+            v.push(("—".into(), MenuAction::HidePanel));
+        }
+        v.push(("Split Right".into(), MenuAction::SplitRight(leaf_id)));
+        v.push(("Close Others".into(), MenuAction::CloseOthers(leaf_id)));
+        v
+    }
+
+    fn settings_menu_items(&self) -> Vec<(String, MenuAction)> {
+        let mut v = vec![
+            (format!("Command Palette…   {}", key_label("⌘⇧P")), MenuAction::Palette),
+            ("—".into(), MenuAction::HidePanel),
+        ];
+        for n in Syntax::theme_names() {
+            let mark = if n == self.settings.theme { "✓ " } else { "  " };
+            v.push((format!("{mark}{n}"), MenuAction::SetTheme(n)));
+        }
+        v.push(("—".into(), MenuAction::HidePanel));
+        v.push((format!("Hide Navigator   {}", key_label("⌘B")), MenuAction::HideNav));
+        v.push((
+            format!("{} Terminal Panel   {}", if self.panel_visible() { "Hide" } else { "Show" }, key_label("⌘J")),
+            MenuAction::TogglePanel,
+        ));
+        v.push((if self.settings.minimap { "Hide Minimap".into() } else { "Show Minimap".into() }, MenuAction::ToggleMinimap));
+        v.push(("—".into(), MenuAction::HidePanel));
+        v.push((format!("Zoom In   {}", key_label("⌘=")), MenuAction::ZoomIn));
+        v.push((format!("Zoom Out   {}", key_label("⌘-")), MenuAction::ZoomOut));
+        v.push(("Reset Layout".into(), MenuAction::ResetLayout));
+        v
+    }
+
+    pub fn open_review_file_menu(&mut self, i: usize, rel: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let seen = self.review.is_viewed(i);
+        let items = vec![
+            ("Open Changes".into(), MenuAction::OpenDiff(i)),
+            ("Open File".into(), MenuAction::OpenInEditor { rel: rel.clone(), line: 0 }),
+            (if seen { "Mark as Not Viewed".into() } else { "Mark as Viewed".into() }, MenuAction::ToggleViewed(i)),
+        ];
+        let _ = rel;
+        self.open_menu(pos, items, None, cx);
+    }
+
+    fn apply_menu(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        self.menu = None;
+        match action {
+            MenuAction::HidePanel => {}
+            MenuAction::SplitRight(leaf) => self.split_active_tab(leaf, Dir::Row, cx),
+            MenuAction::SplitDown(leaf) => self.split_active_tab(leaf, Dir::Col, cx),
+            MenuAction::CloseOthers(leaf) => {
+                let keep = self.layout.find_leaf(leaf).and_then(|l| l.active_tab());
+                let tabs: Vec<Tab> = self
+                    .layout
+                    .find_leaf(leaf)
+                    .map(|l| match &l.kind {
+                        NodeKind::Leaf { tabs, .. } => tabs.iter().filter(|t| Some(*t) != keep.as_ref()).cloned().collect(),
+                        _ => vec![],
+                    })
+                    .unwrap_or_default();
+                for t in tabs {
+                    self.close_tab_cx(&t, cx);
+                }
+            }
+            MenuAction::CloseAll(leaf) => {
+                let tabs: Vec<Tab> = self
+                    .layout
+                    .find_leaf(leaf)
+                    .map(|l| match &l.kind {
+                        NodeKind::Leaf { tabs, .. } => tabs.clone(),
+                        _ => vec![],
+                    })
+                    .unwrap_or_default();
+                for t in tabs {
+                    self.close_tab_cx(&t, cx);
+                }
+            }
+            MenuAction::Reveal(p) => {
+                let rel = self.rel(&p);
+                self.tree.reveal(&rel);
+                self.show_view(View::Explorer);
+            }
+            MenuAction::CopyPath(p) => cx.write_to_clipboard(ClipboardItem::new_string(p.to_string_lossy().to_string())),
+            MenuAction::CopyRel(p) => {
+                let r = self.rel(&p);
+                cx.write_to_clipboard(ClipboardItem::new_string(r));
+            }
+            MenuAction::SplitTerminal(leaf) => {
+                let n = self.next_term_id();
+                self.ensure_term(n, cx);
+                let tab = Tab::Terminal(n);
+                self.split_leaf_off(tab, leaf, Dir::Row, cx);
+                self.focus_term = Some(n);
+            }
+            MenuAction::KillTerminal(n) => {
+                let tab = Tab::Terminal(n);
+                self.layout.remove_tab(&tab);
+                self.forget_tab(&tab);
+            }
+            MenuAction::SetTheme(name) => self.set_theme(&name, cx),
+            MenuAction::Palette => self.palette.show_with(">", cx),
+            MenuAction::ZoomIn => self.set_font(self.settings.font_size + 1.0, cx),
+            MenuAction::ZoomOut => self.set_font(self.settings.font_size - 1.0, cx),
+            MenuAction::ResetLayout => self.reset_layout(cx),
+            MenuAction::TogglePanel => self.toggle_panel(cx),
+            MenuAction::HideNav => self.nav_visible = false,
+            MenuAction::ToggleMinimap => {
+                self.settings.minimap = !self.settings.minimap;
+                self.save_settings();
+            }
+            MenuAction::OpenDiff(i) => self.apply_review_action(ReviewAction::OpenDiff(i), cx),
+            MenuAction::OpenInEditor { rel, line } => self.apply_review_action(ReviewAction::OpenInEditor { rel, line }, cx),
+            MenuAction::ToggleViewed(i) => self.review.toggle_viewed(i),
+        }
+        cx.notify();
+    }
+
+    fn split_active_tab(&mut self, leaf_id: u64, dir: Dir, cx: &mut Context<Self>) {
+        let Some(tab) = self.layout.find_leaf(leaf_id).and_then(|l| l.active_tab()) else { return };
+        let count = self
+            .layout
+            .find_leaf(leaf_id)
+            .map(|l| match &l.kind {
+                NodeKind::Leaf { tabs, .. } => tabs.len(),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        if count < 2 {
+            self.set_status("Split Editor needs a second tab in this group");
+            cx.notify();
+            return;
+        }
+        self.layout.remove_tab(&tab);
+        self.split_leaf_off(tab, leaf_id, dir, cx);
+    }
+
+    fn split_leaf_off(&mut self, tab: Tab, leaf_id: u64, dir: Dir, cx: &mut Context<Self>) {
+        fn wrap(node: &mut Node, id: u64, dir: Dir, tab: Tab, new_leaf_id: u64, split_id: u64) -> bool {
+            if node.id == id && matches!(node.kind, NodeKind::Leaf { .. }) {
+                let old_kind = std::mem::replace(&mut node.kind, NodeKind::Leaf { tabs: vec![], active: 0 });
+                let old_leaf = Node { id, kind: old_kind };
+                node.id = split_id;
+                node.kind = NodeKind::Split { dir, ratio: 0.5, a: Box::new(old_leaf), b: Box::new(Node::leaf(new_leaf_id, vec![tab])) };
+                true
+            } else {
+                match &mut node.kind {
+                    NodeKind::Split { a, b, .. } => wrap(a, id, dir, tab.clone(), new_leaf_id, split_id) || wrap(b, id, dir, tab, new_leaf_id, split_id),
+                    _ => false,
+                }
+            }
+        }
+        let new_leaf_id = self.alloc_id();
+        let split_id = self.alloc_id();
+        wrap(&mut self.layout, leaf_id, dir, tab.clone(), new_leaf_id, split_id);
+        self.focus_tab(&tab);
+        cx.notify();
+    }
+
+    fn drop_tab_on_leaf(&mut self, tab: Tab, leaf_id: u64, cx: &mut Context<Self>) {
+        self.dragging_tab = None;
+        let edge = self.hover_edge.take().filter(|(id, _)| *id == leaf_id).map(|(_, e)| e);
+        // if already in this leaf and no edge split, just activate
+        let src_leaf = self.layout.leaf_of_tab(&tab);
+        if src_leaf == Some(leaf_id) && edge.is_none() {
+            self.focus_tab(&tab);
+            cx.notify();
+            return;
+        }
+        match edge {
+            None => {
+                self.layout.remove_tab(&tab);
+                self.add_tab_near(tab, Some(leaf_id));
+            }
+            Some(e) => {
+                if src_leaf == Some(leaf_id) {
+                    let count = self.layout.find_leaf(leaf_id).map(|l| match &l.kind { NodeKind::Leaf { tabs, .. } => tabs.len(), _ => 0 }).unwrap_or(0);
+                    if count < 2 {
+                        self.focus_tab(&tab);
+                        cx.notify();
+                        return;
+                    }
+                }
+                self.layout.remove_tab(&tab);
+                let dir = match e {
+                    Edge::Left | Edge::Right => Dir::Row,
+                    Edge::Top | Edge::Bottom => Dir::Col,
+                };
+                // split_leaf_off puts the old leaf first; for Left/Top we want the new tab first.
+                self.split_leaf_off(tab.clone(), leaf_id, dir, cx);
+                if matches!(e, Edge::Left | Edge::Top) {
+                    // swap ratio so the new leaf occupies the first half visually: flip children
+                    fn flip(node: &mut Node, id: u64) {
+                        match &mut node.kind {
+                            NodeKind::Split { a, b, .. } => {
+                                if a.id == id || b.id == id {
+                                    std::mem::swap(a, b);
+                                } else {
+                                    flip(a, id);
+                                    flip(b, id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(src) = self.layout.leaf_of_tab(&tab) {
+                        flip(&mut self.layout, src);
+                    }
+                }
+                self.focus_tab(&tab);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_dragging_from_move(&mut self, tab: Tab, pos: Point<Pixels>) {
+        self.dragging_tab = Some(tab);
+        self.hover_edge = None;
+        for (id, bounds) in &self.leaf_bounds {
+            if bounds.contains(&pos) {
+                let dxl = f32::from(pos.x - bounds.left());
+                let dxr = f32::from(bounds.right() - pos.x);
+                let dyt = f32::from(pos.y - bounds.top());
+                let dyb = f32::from(bounds.bottom() - pos.y);
+                let mut best = (f32::MAX, Edge::Left);
+                for (d, e) in [(dxl, Edge::Left), (dxr, Edge::Right), (dyt, Edge::Top), (dyb, Edge::Bottom)] {
+                    if d < best.0 {
+                        best = (d, e);
+                    }
+                }
+                if best.0 < 28.0 {
+                    self.hover_edge = Some((*id, best.1));
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn close_self_window(cx: &mut Context<AppView>) {
+    if let Some(h) = cx.active_window() {
+        let _ = h.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+impl Drop for AppView {
+    fn drop(&mut self) {
+        self.persist_layout(true);
+        // terminal panes shut down via TermPane::drop when the entities drop
+    }
+}
+
+// ── rendering ───────────────────────────────────────────────────────────────────
+
+fn find_node(node: &Node, id: u64) -> Option<Node> {
+    if node.id == id {
+        return Some(node.clone());
+    }
+    match &node.kind {
+        NodeKind::Split { a, b, .. } => find_node(a, id).or_else(|| find_node(b, id)),
+        _ => None,
+    }
+}
+
+/// A TabDrag ghost view (the thing GPUI draws under the cursor while dragging).
+pub struct TabDragView {
+    label: String,
+    position: Point<Pixels>,
+    th: Theme,
+}
+
+impl Render for TabDragView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let sz = size(px(120.), px(28.));
+        div()
+            .pl(self.position.x - sz.width / 2.0)
+            .pt(self.position.y - sz.height / 2.0)
+            .child(
+                div()
+                    .w(sz.width)
+                    .h(sz.height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(self.th.list_sel)
+                    .border_1()
+                    .border_color(self.th.border_strong)
+                    .text_size(px(12.5))
+                    .text_color(self.th.text)
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NavAct {
+    GoFile,
+    RefreshFiles,
+    CollapseTree,
+    ToggleVars,
+}
+
+impl AppView {
+    fn bounds_recorder(&self, entity: &Entity<AppView>, id: u64, leaf: bool) -> AnyElement {
+        let e = entity.clone();
+        canvas(
+            move |bounds, _window, cx| {
+                let _ = e.update(cx, |a, _| {
+                    if leaf {
+                        a.leaf_bounds.insert(id, bounds);
+                    } else {
+                        a.split_bounds.insert(id, bounds);
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+        .into_any_element()
+    }
+
+    fn tab_label(&self, tab: &Tab, active: bool, dupes: &HashSet<String>, cx: &GpuiApp) -> (Option<(char, Col, f32)>, String, Col, bool, Option<(String, Col)>) {
+        let th = &self.theme;
+        let col = if active { th.text } else { th.faint };
+        match tab {
+            Tab::Welcome => (Some((icons::SPARKLE, th.accent, 14.0)), "Welcome".into(), col, true, None),
+            Tab::Review => {
+                let t = self.review.title();
+                (Some((icons::DIFF, th.git_modified, 14.0)), t.trim_start_matches("Δ ").to_string(), col, false, Some(("  diff".into(), th.faint)))
+            }
+            Tab::Editor(p) => {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let dirty = self.docs.get(p).is_some_and(|e| e.read(cx).doc.dirty());
+                let (g, gc) = icons::file_icon(&name);
+                let status = self.review.status_of(p);
+                let col = match status {
+                    Some(s) if active => th.status(s),
+                    Some(s) => mul_alpha(th.status(s), 0.7),
+                    None => col,
+                };
+                let dir = if dupes.contains(&name) {
+                    let rel = self.rel(p);
+                    rel.rsplit_once('/').map(|(d, _)| format!("  {}", d.rsplit('/').next().unwrap_or(d))).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let suffix = format!("{dir}{}", if dirty { " ●" } else { "" });
+                (Some((g, gc, 15.0)), name, col, false, (!suffix.is_empty()).then_some((suffix, th.faint)))
+            }
+            Tab::Terminal(n) => {
+                let shell = std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "terminal".into());
+                let label = if *n > 1 { format!("{shell} {n}") } else { shell };
+                (Some((icons::TERMINAL, col, 14.0)), label, col, false, None)
+            }
+        }
+    }
+
+    fn node_element(&mut self, id: u64, top_left: u64, top_right: u64, dupes: &HashSet<String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(node) = find_node(&self.layout, id) else { return div().into_any_element() };
+        match node.kind {
+            NodeKind::Leaf { tabs, active } => self.leaf_element(id, tabs, active, id == top_left, id == top_right, dupes, window, cx),
+            NodeKind::Split { dir, ratio, a, b } => {
+                let entity = cx.entity();
+                let th = self.theme.clone();
+                let (a_id, b_id) = (a.id, b.id);
+                let mut container = div().relative().flex().flex_grow(1.).flex_shrink(1.).min_w_0().min_h_0();
+                container = container.child(div().absolute().inset_0().child(self.bounds_recorder(&entity, id, false)));
+                let wrap = |ratio: f32, child: AnyElement| {
+                    div().flex_grow(ratio).flex_shrink(1.).flex_basis(px(0.)).min_w_0().min_h_0().flex().flex_col().child(child)
+                };
+                let a_el = self.node_element(a_id, top_left, top_right, dupes, window, cx);
+                let b_el = self.node_element(b_id, top_left, top_right, dupes, window, cx);
+                let e = entity.clone();
+                let divider = match dir {
+                    Dir::Row => div()
+                        .w(px(GAP))
+                        .flex_none()
+                        .cursor_col_resize()
+                        .bg(th.window)
+                        .hover(|this| this.bg(th.accent))
+                        .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
+                            cx.stop_propagation();
+                            let _ = e.update(cx, |a, cx| {
+                                if let Some(bounds) = a.split_bounds.get(&id).copied() {
+                                    a.dragging_split = Some(DragSplit { id, container: bounds });
+                                }
+                                let _ = ev;
+                                cx.notify();
+                            });
+                        }),
+                    Dir::Col => div()
+                        .h(px(GAP))
+                        .flex_none()
+                        .cursor_row_resize()
+                        .bg(th.window)
+                        .hover(|this| this.bg(th.accent))
+                        .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
+                            cx.stop_propagation();
+                            let _ = e.update(cx, |a, cx| {
+                                if let Some(bounds) = a.split_bounds.get(&id).copied() {
+                                    a.dragging_split = Some(DragSplit { id, container: bounds });
+                                }
+                                let _ = ev;
+                                cx.notify();
+                            });
+                        }),
+                };
+                container = match dir {
+                    Dir::Row => container.flex_row().child(wrap(ratio, a_el)).child(divider).child(wrap(1.0 - ratio, b_el)),
+                    Dir::Col => container.flex_col().child(wrap(ratio, a_el)).child(divider).child(wrap(1.0 - ratio, b_el)),
+                };
+                container.into_any_element()
+            }
+        }
+    }
+
+    fn leaf_element(&mut self, leaf_id: u64, tabs: Vec<Tab>, active: usize, is_top_left: bool, is_top_right: bool, dupes: &HashSet<String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        let active_tab = tabs.get(active).cloned();
+        let group_focused = self.focused_leaf == Some(leaf_id);
+        let is_term_group = matches!(active_tab, Some(Tab::Terminal(_)));
+
+        // ── tab bar ──
+        let mut tabbar = div()
+            .relative()
+            .h(px(TAB_BAR_H))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, move |ev, window, _cx| {
+                if ev.click_count >= 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            });
+        if is_top_left {
+            tabbar = tabbar.child(div().w(px(TRAFFIC_W + NAV_BTNS_W)).flex_none());
+            // back/forward (drawn in the inset region)
+            let (can_back, can_fwd) = (!self.back.is_empty(), !self.fwd.is_empty());
+            let e = entity.clone();
+            let th_back = th.clone();
+            let back_btn = div()
+                .id(("hist-back", leaf_id))
+                .w(px(22.))
+                .h(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|this| this.bg(th.hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| cx.stop_propagation())
+                .child(icon_el(icons::ARROW_LEFT, 16.0, if can_back { th.dim } else { mul_alpha(th.faint, 0.4) }))
+                .on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| {
+                        if !a.back.is_empty() {
+                            a.go_history(true, cx);
+                        }
+                    });
+                })
+                .tooltip(move |_, cx| tooltip_any(format!("Go Back ({})", key_label(if MAC { "⌃-" } else { "Alt+←" })), th_back.clone(), cx));
+            let e = entity.clone();
+            let th_fwd = th.clone();
+            let fwd_btn = div()
+                .id(("hist-fwd", leaf_id))
+                .w(px(22.))
+                .h(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|this| this.bg(th.hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| cx.stop_propagation())
+                .child(icon_el(icons::ARROW_RIGHT, 16.0, if can_fwd { th.dim } else { mul_alpha(th.faint, 0.4) }))
+                .on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| {
+                        if !a.fwd.is_empty() {
+                            a.go_history(false, cx);
+                        }
+                    });
+                })
+                .tooltip(move |_, cx| tooltip_any(format!("Go Forward ({})", key_label(if MAC { "⌃⇧-" } else { "Alt+→" })), th_fwd.clone(), cx));
+            tabbar = tabbar.child(div().absolute().left(px(TRAFFIC_W)).top(px((TAB_BAR_H - 22.0) / 2.0)).flex().gap(px(2.)).child(back_btn).child(fwd_btn));
+        }
+
+        let mut pills = div().id("tab-pills-scroll").flex_1().min_w_0().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll();
+        for (i, tab) in tabs.iter().enumerate() {
+            let is_active = i == active;
+            let (icon, label, col, italic, suffix) = self.tab_label(tab, is_active, dupes, cx);
+            let bg = if is_active {
+                if is_term_group {
+                    th.side
+                } else if group_focused {
+                    th.list_sel
+                } else {
+                    th.hover
+                }
+            } else {
+                gpui::transparent_black()
+            };
+            let mut pill = div()
+                .id(format!("tab-pill-{leaf_id}-{i}"))
+                .h(px(PILL_H))
+                .mt(px(PILL_TOP))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(bg)
+                .hover(|this| this.bg(th.hover));
+            if let Some((g, gc, gs)) = icon {
+                pill = pill.child(icon_el(g, gs, gc));
+            }
+            let mut label_el = div().text_size(px(13.)).text_color(col).flex_none().child(label.clone());
+            if italic {
+                label_el = label_el.italic();
+            }
+            pill = pill.child(label_el);
+            if let Some((suf, sc)) = suffix {
+                pill = pill.child(div().text_size(px(13.)).text_color(sc).flex_none().child(suf));
+            }
+            // close button
+            {
+                let e = entity.clone();
+                let t = tab.clone();
+                pill = pill.child(
+                    div()
+                        .id(format!("tab-close-{leaf_id}-{i}"))
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_none()
+                        .ml(px(2.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .hover(|this| this.bg(th.border_strong))
+                        .child(icon_el(icons::CLOSE, 11.0, th.faint))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = e.update(cx, |a, cx| a.close_tab_cx(&t, cx));
+                        }),
+                );
+            }
+            pill = pill.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+            });
+            // activate on click
+            {
+                let e = entity.clone();
+                let t = tab.clone();
+                pill = pill.on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| {
+                        a.focus_tab(&t);
+                        if let Tab::Editor(p) = &t {
+                            a.active_doc = Some(p.clone());
+                            a.focus_editor = Some(p.clone());
+                        } else if let Tab::Terminal(n) = t {
+                            a.focus_term = Some(n);
+                        } else if t == Tab::Review {
+                            a.focus_review(cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+            // right-click menu
+            {
+                let e = entity.clone();
+                let t = tab.clone();
+                pill = pill.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let _ = e.update(cx, |a, cx| {
+                        let items = a.tab_menu_items(&t, leaf_id);
+                        a.open_menu(ev.position, items, None, cx);
+                    });
+                });
+            }
+            // drag to move/split
+            {
+                let t = tab.clone();
+                let th2 = th.clone();
+                pill = pill.on_drag(TabDrag(t.clone()), move |drag: &TabDrag, position, _window, cx| {
+                    cx.new(|_| TabDragView {
+                        label: match &drag.0 {
+                            Tab::Editor(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                            Tab::Terminal(n) => format!("terminal {n}"),
+                            Tab::Review => "Review".into(),
+                            Tab::Welcome => "Welcome".into(),
+                        },
+                        position,
+                        th: th2.clone(),
+                    })
+                });
+            }
+            // tooltip: editor path
+            if let Tab::Editor(p) = tab {
+                let tip = self.rel(p);
+                let th2 = th.clone();
+                pill = pill.tooltip(move |_, cx| tooltip_any(tip.clone(), th2.clone(), cx));
+            }
+            pills = pills.child(pill);
+        }
+        tabbar = tabbar.child(pills);
+
+        // right side of the tab bar
+        if is_top_right && !self.nav_visible {
+            let name = match self.view {
+                View::Explorer => "Files",
+                View::Scm => "Changes",
+                View::Outline => "Outline",
+                View::Search => "Search",
+            };
+            let e = entity.clone();
+            let th2 = th.clone();
+            tabbar = tabbar.child(
+                div()
+                    .id("show-nav-pill")
+                    .w(px(SHOW_NAV_W))
+                    .h(px(24.))
+                    .flex_none()
+                    .mr(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(th.border)
+                    .text_size(px(12.5))
+                    .text_color(th.dim)
+                    .hover(|this| this.bg(th.hover).text_color(th2.text))
+                    .child(icon_el(icons::CHEVRON_LEFT, 13.0, th.faint))
+                    .child(name.to_string())
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| {
+                            a.nav_visible = true;
+                            cx.notify();
+                        });
+                    })
+                    .tooltip(move |_, cx| tooltip_any(format!("Show Navigator ({})", key_label("⌘B")), th2.clone(), cx)),
+            );
+        }
+        if toolbar_w(active_tab.as_ref()) > 0.0 {
+            match &active_tab {
+                Some(Tab::Terminal(_)) => {
+                    let e = entity.clone();
+                    tabbar = tabbar.child(
+                        icons::icon_button(("tabbar-new-term", leaf_id), icons::ADD, &format!("New Terminal ({})", key_label("⌃⇧`")), &th, 24.0, 16.0, false)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = e.update(cx, |a, cx| {
+                                    let n = a.next_term_id();
+                                    a.ensure_term(n, cx);
+                                    a.add_tab_near(Tab::Terminal(n), Some(leaf_id));
+                                    a.focus_term = Some(n);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                    let e = entity.clone();
+                    tabbar = tabbar.child(
+                        div()
+                            .id(("tabbar-term-menu", leaf_id))
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(th.hover))
+                            .child(icon_el(icons::ELLIPSIS, 16.0, th.dim))
+                            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                cx.stop_propagation();
+                                let _ = e.update(cx, |a, cx| {
+                                    let items = a.group_menu_items(leaf_id);
+                                    a.open_menu(ev.position, items, None, cx);
+                                });
+                            }),
+                    );
+                }
+                Some(_) => {
+                    let e = entity.clone();
+                    tabbar = tabbar.child(
+                        div()
+                            .id(("tabbar-menu", leaf_id))
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(th.hover))
+                            .child(icon_el(icons::ELLIPSIS, 16.0, th.dim))
+                            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                cx.stop_propagation();
+                                let _ = e.update(cx, |a, cx| {
+                                    let items = a.group_menu_items(leaf_id);
+                                    a.open_menu(ev.position, items, None, cx);
+                                });
+                            }),
+                    );
+                }
+                None => {}
+            }
+        }
+
+        // ── body ──
+        let body_bg = if is_term_group { th.side } else { th.bg };
+        let content = match &active_tab {
+            Some(tab) => self.pane_content(tab, window, cx),
+            None => div().into_any_element(),
+        };
+        let mut body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .min_h_0()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(th.border)
+            .bg(body_bg);
+        body = body.child(div().absolute().inset_0().child(self.bounds_recorder(&entity, leaf_id, true)));
+        body = body.child(content);
+        if self.dragging_tab.is_some() {
+            let zones: [(Edge, Div); 0] = [];
+            let _ = zones;
+            for (edge, style_fn) in [
+                (Edge::Left, 0usize),
+                (Edge::Right, 1),
+                (Edge::Top, 2),
+                (Edge::Bottom, 3),
+            ] {
+                let hot = self.hover_edge == Some((leaf_id, edge));
+                let mut zone = div().absolute().bg(if hot { mul_alpha(th.accent, 0.35) } else { mul_alpha(th.accent, 0.08) });
+                zone = match style_fn {
+                    0 => zone.left(px(0.)).top(px(0.)).bottom(px(0.)).w(px(26.)),
+                    1 => zone.right(px(0.)).top(px(0.)).bottom(px(0.)).w(px(26.)),
+                    2 => zone.top(px(0.)).left(px(0.)).right(px(0.)).h(px(26.)),
+                    _ => zone.bottom(px(0.)).left(px(0.)).right(px(0.)).h(px(26.)),
+                };
+                body = body.child(zone);
+            }
+        }
+        // drop target for tab drags
+        {
+            let e = entity.clone();
+            body = body.on_drop(move |drag: &TabDrag, _window, cx| {
+                let tab = drag.0.clone();
+                let _ = e.update(cx, |a, cx| a.drop_tab_on_leaf(tab, leaf_id, cx));
+            });
+        }
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .min_w_0()
+            .min_h_0()
+            .child(tabbar)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn pane_content(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        match tab {
+            Tab::Editor(p) => {
+                let entity = self.ensure_editor(p, cx);
+                let markers = self.review.markers_for_path(p);
+                let owned = EditorCtx {
+                    syntax: self.syntax.clone(),
+                    theme: th.clone(),
+                    font_size: self.settings.font_size,
+                    markers: markers.clone(),
+                    minimap: self.settings.minimap,
+                };
+                editor_element(entity, owned, window, cx)
+            }
+            Tab::Terminal(n) => match self.ensure_term(*n, cx) {
+                Some(entity) => terminal_element(entity, TermCtx { theme: th, font_size: self.settings.font_size }, window, cx),
+                None => div()
+                    .p(px(12.))
+                    .text_size(px(13.))
+                    .text_color(th.red)
+                    .child(self.term_errors.get(n).cloned().unwrap_or_default())
+                    .into_any_element(),
+            },
+            Tab::Review => self.review_pane(window, cx),
+            Tab::Welcome => self.welcome_element(window, cx),
+        }
+    }
+
+    fn review_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        let Some(repo) = self.review.repo.clone() else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(th.dim)
+                .child(self.review.error.clone().unwrap_or_else(|| "Loading…".into()))
+                .into_any_element();
+        };
+        let Some(cur) = self.review.current.filter(|&c| c < repo.entries.len()) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(th.dim)
+                .child("Pick a file in Changes to review it")
+                .into_any_element();
+        };
+        let entry = repo.entries[cur].clone();
+        let fd = self.review.current_fd();
+        let seen = self.review.is_viewed(cur);
+
+        // toolbar
+        let mut toolbar = div().h(px(28.)).flex_none().w_full().flex().items_center().px(px(12.)).gap(px(4.)).border_b_1().border_color(th.border).bg(th.bg);
+        {
+            let (dir, name) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
+            for seg in dir.split('/').filter(|s| !s.is_empty()) {
+                toolbar = toolbar
+                    .child(div().text_size(px(12.5)).text_color(th.faint).flex_none().child(seg.to_string()))
+                    .child(icon_el(icons::CHEVRON_RIGHT, 12.0, th.faint));
+            }
+            let (g, gc) = icons::file_icon(name);
+            toolbar = toolbar
+                .child(icon_el(g, 15.0, gc))
+                .child(div().text_size(px(12.5)).text_color(th.text_ui).flex_none().child(name.to_string()))
+                .child(div().ml(px(6.)).text_size(px(12.)).text_color(th.git_added).flex_none().child(format!("+{}", entry.added)))
+                .child(div().text_size(px(12.)).text_color(th.git_deleted).flex_none().child(format!("−{}", entry.deleted)));
+            if let Some(old) = &entry.old_path {
+                toolbar = toolbar.child(div().ml(px(6.)).text_size(px(12.)).text_color(th.faint).flex_none().child(format!("renamed from {old}")));
+            }
+        }
+        toolbar = toolbar.child(div().flex_1());
+        if let Some(fd) = &fd
+            && !fd.hunks.is_empty()
+        {
+            let k = self.review.active.map(|a| a + 1).unwrap_or(0);
+            let fi = self.review.order_position(cur).unwrap_or(cur) + 1;
+            toolbar = toolbar.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(th.faint)
+                    .flex_none()
+                    .mr(px(6.))
+                    .child(format!("{k} of {} changes · file {fi} of {}", fd.hunks.len(), repo.entries.len())),
+            );
+        }
+        {
+            let mk_btn = |id: &'static str, icon: char, tip: String, on: bool, act: DiffAct, entity: Entity<AppView>, th: Theme| {
+                icons::icon_button(id, icon, &tip, &th, 22.0, 16.0, on).on_click(move |_, _, cx| {
+                    let _ = entity.update(cx, |a, cx| a.diff_toolbar(act, cx));
+                })
+            };
+            toolbar = toolbar
+                .child(mk_btn("diff-prev-change", icons::ARROW_UP, "Previous Change (p)".into(), false, DiffAct::PrevChange, entity.clone(), th.clone()))
+                .child(mk_btn("diff-next-change", icons::ARROW_DOWN, "Next Change (n)".into(), false, DiffAct::NextChange, entity.clone(), th.clone()))
+                .child(mk_btn("diff-prev-file", icons::ARROW_LEFT, "Previous File ([)".into(), false, DiffAct::PrevFile, entity.clone(), th.clone()))
+                .child(mk_btn("diff-next-file", icons::ARROW_RIGHT, "Next File (])".into(), false, DiffAct::NextFile, entity.clone(), th.clone()))
+                .child(mk_btn(
+                    "diff-viewed",
+                    icons::CHECK,
+                    if seen { "Mark as Not Viewed (v)".into() } else { "Mark as Viewed (v)".into() },
+                    seen,
+                    DiffAct::ToggleViewed,
+                    entity.clone(),
+                    th.clone(),
+                ))
+                .child(mk_btn("diff-open", icons::GO_TO_FILE, "Open File (e)".into(), false, DiffAct::OpenInEditor, entity.clone(), th.clone()));
+        }
+
+        let active_range = fd.as_ref().and_then(|fd| self.review.active.and_then(|a| Some((fd.hunks.get(a).copied()?, fd.hunk_ends.get(a).copied()?))));
+        let snap = crate::review::DiffSnapshot {
+            fd,
+            th: th.clone(),
+            font_size: self.settings.font_size,
+            scroll_x: self.review.scroll_x,
+            active: active_range,
+            fg: self.syntax.foreground(),
+        };
+
+        let e_focus = entity.clone();
+        let e_keys = entity.clone();
+        let e_wheel = entity.clone();
+        let e_dbl = entity.clone();
+        let mut wrap = div()
+            .relative()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .key_context("SlateReview")
+            .track_focus(&self.review_focus)
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(crate::review::diff_element(snap, entity.clone())));
+        wrap = wrap
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                let _ = e_focus.update(cx, |a, cx| {
+                    a.review_focus.focus(window, cx);
+                    if ev.click_count >= 2 {
+                        a.review_open_line_at(ev.position, cx);
+                    }
+                    cx.notify();
+                });
+                let _ = e_dbl;
+            })
+            .on_scroll(move |ev, _window, cx| {
+                let _ = e_wheel.update(cx, |a, cx| {
+                    let d = ev.delta.pixel_delta(px(a.review.last_line_h.max(1.0)));
+                    a.review.scroll_y -= f32::from(d.y);
+                    a.review.scroll_x -= f32::from(d.x);
+                    cx.notify();
+                });
+            })
+            .on_key_down(move |ev, window, cx| {
+                let handled = e_keys.update(cx, |a, cx| a.review_key(ev, window, cx));
+                if handled {
+                    cx.stop_propagation();
+                }
+            });
+        let _ = e_wheel;
+        wrap.into_any_element()
+    }
+
+    fn review_open_line_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(bounds) = self.review.last_bounds else { return };
+        let Some(fd) = self.review.current_fd() else { return };
+        let line_h = self.review.last_line_h.max(1.0);
+        let row = self.review.last_first + ((f32::from(pos.y - bounds.top())) / line_h).floor().max(0.0) as usize;
+        let Some(rel) = self.review.repo.as_ref().map(|r| r.entries[self.review.current.unwrap_or(0)].path.clone()) else { return };
+        let line = fd.lines[row.min(fd.lines.len().saturating_sub(1))..]
+            .iter()
+            .find(|l| l.new > 0)
+            .map(|l| l.new as usize - 1)
+            .unwrap_or(0);
+        let top = self.review.repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| self.root.clone());
+        self.open(&top.join(rel), Some(line), 0, true, cx);
+    }
+
+    fn diff_toolbar(&mut self, act: DiffAct, cx: &mut Context<Self>) {
+        match act {
+            DiffAct::PrevChange => self.review_change_step(-1, cx),
+            DiffAct::NextChange => self.review_change_step(1, cx),
+            DiffAct::PrevFile => {
+                if let Some(ReviewAction::OpenDiff(i)) = self.review.step_file(-1) {
+                    self.apply_review_action(ReviewAction::OpenDiff(i), cx);
+                }
+            }
+            DiffAct::NextFile => {
+                if let Some(ReviewAction::OpenDiff(i)) = self.review.step_file(1) {
+                    self.apply_review_action(ReviewAction::OpenDiff(i), cx);
+                }
+            }
+            DiffAct::ToggleViewed => {
+                if let Some(cur) = self.review.current {
+                    let was = self.review.is_viewed(cur);
+                    self.review.toggle_viewed(cur);
+                    if !was
+                        && let Some(n) = self.review.next_unviewed(cur)
+                    {
+                        self.apply_review_action(ReviewAction::OpenDiff(n), cx);
+                        return;
+                    }
+                }
+            }
+            DiffAct::OpenInEditor => {
+                let fd = self.review.current_fd();
+                let line = self.review.top_new_line(&fd);
+                if let Some(ReviewAction::OpenInEditor { rel, line }) = Some(ReviewAction::OpenInEditor {
+                    rel: self
+                        .review
+                        .repo
+                        .as_ref()
+                        .and_then(|r| self.review.current.and_then(|c| r.entries.get(c).map(|e| e.path.clone())))
+                        .unwrap_or_default(),
+                    line,
+                }) {
+                    self.apply_review_action(ReviewAction::OpenInEditor { rel, line }, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn review_change_step(&mut self, d: isize, cx: &mut Context<Self>) {
+        let Some(fd) = self.review.current_fd() else { return };
+        if fd.hunks.is_empty() {
+            return;
+        }
+        let vis = self.review.visible_hunk(&fd);
+        let k = if d < 0 && vis < 0 { -1 } else { vis + d };
+        if k < 0 || k >= fd.hunks.len() as isize {
+            if let Some(ReviewAction::OpenDiff(j)) = self.review.step_file(d) {
+                self.review.open(j, d < 0);
+                self.show_review(cx);
+            }
+        } else {
+            let k = k as usize;
+            self.review.active = Some(k);
+            let line_h = self.review.last_line_h.max(1.0);
+            let top = self.review.scroll_y / line_h;
+            let (s, en) = (fd.hunks[k] as f32, fd.hunk_ends[k] as f32);
+            let view_rows = self.review.last_bounds.map(|b| f32::from(b.bottom() - b.top()) / line_h).unwrap_or(20.0);
+            if s < top || en >= top + view_rows - 1.0 {
+                self.review.scroll_to_hunk(&fd, k, line_h);
+            }
+        }
+        cx.notify();
+    }
+
+    fn review_key(&mut self, ev: &gpui::KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return false;
+        }
+        let line_h = self.review.last_line_h.max(1.0);
+        let view_h = self.review.last_bounds.map(|b| f32::from(b.bottom() - b.top())).unwrap_or(400.0);
+        match ev.keystroke.key.as_str() {
+            "n" if !m.shift => {
+                self.review_change_step(1, cx);
+                true
+            }
+            "p" if !m.shift => {
+                self.review_change_step(-1, cx);
+                true
+            }
+            "]" => {
+                self.diff_toolbar(DiffAct::NextFile, cx);
+                true
+            }
+            "[" => {
+                self.diff_toolbar(DiffAct::PrevFile, cx);
+                true
+            }
+            "v" if !m.shift => {
+                self.diff_toolbar(DiffAct::ToggleViewed, cx);
+                true
+            }
+            "e" if !m.shift => {
+                self.diff_toolbar(DiffAct::OpenInEditor, cx);
+                true
+            }
+            "j" | "down" => {
+                self.review.scroll_y += line_h;
+                cx.notify();
+                true
+            }
+            "k" | "up" => {
+                self.review.scroll_y -= line_h;
+                cx.notify();
+                true
+            }
+            "space" | "pagedown" => {
+                self.review.scroll_y += view_h - 2.0 * line_h;
+                cx.notify();
+                true
+            }
+            "pageup" => {
+                self.review.scroll_y -= view_h - 2.0 * line_h;
+                cx.notify();
+                true
+            }
+            "g" => {
+                self.review.scroll_y = if m.shift { f32::MAX } else { 0.0 };
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ── navigator ─────────────────────────────────────────────────────────────────
+
+    fn navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        let mut col = div()
+            .relative()
+            .w(px(self.nav_width))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pr(px(GAP))
+            .pb(px(GAP));
+
+        // resize handle on the left edge
+        {
+            let e = entity.clone();
+            col = col.child(
+                div()
+                    .id("nav-resize")
+                    .absolute()
+                    .left(px(-3.))
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .w(px(6.))
+                    .cursor_col_resize()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = e.update(cx, |a, cx| {
+                            a.dragging_nav = true;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        // switcher in the title row
+        col = col.child(self.nav_switcher(&th, &entity));
+
+        // card
+        let mut card = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(th.border)
+            .bg(th.side)
+            .overflow_hidden();
+        card = card.child(self.nav_body(window, cx));
+        card = card.child(self.nav_footer(window, cx, &entity));
+        col.child(card).into_any_element()
+    }
+
+    fn nav_switcher(&mut self, th: &Theme, entity: &Entity<AppView>) -> AnyElement {
+        let n_changes = self.review.repo.as_ref().map(|r| r.entries.len()).unwrap_or(0);
+        let items: [(View, char, &str, String); 4] = [
+            (View::Explorer, icons::FILES, "Files", format!("Files ({})", key_label("⌘⇧E"))),
+            (View::Scm, icons::SOURCE_CONTROL, "Changes", format!("Changes ({})", key_label("⌘⇧G"))),
+            (View::Outline, icons::LIST_TREE, "Outline", "Symbols in this file".into()),
+            (View::Search, icons::SEARCH, "Search", format!("Find in Files ({})", key_label("⌘⇧F"))),
+        ];
+        let compact = self.nav_width < 300.0;
+        let mut track = div()
+            .h(px(TAB_BAR_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(2.))
+            .pt(px(PILL_TOP))
+            .pb(px(TAB_BAR_H - PILL_TOP - PILL_H));
+        let mut inner = div()
+            .flex_1()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(th.border)
+            .bg(th.side);
+        for (v, icon, text, tip) in items {
+            let on = self.view == v;
+            let badge = if v == View::Scm && n_changes > 0 {
+                Some(if n_changes > 99 { "99+".to_string() } else { n_changes.to_string() })
+            } else {
+                None
+            };
+            let e = entity.clone();
+            let th2 = th.clone();
+            let mut seg = div()
+                .id(format!("nav-seg-{}", v as u8))
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .px(px(4.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(12.5));
+            if on {
+                seg = seg.bg(th.list_sel).text_color(th.text);
+            } else {
+                seg = seg.text_color(th.faint).hover(|this| this.bg(th.hover).text_color(th2.text_ui));
+            }
+            seg = seg.child(icon_el(icon, 14.0, if on { th.text } else { th.faint }));
+            if !compact || on {
+                seg = seg.child(div().flex_none().truncate().child(text.to_string()));
+            }
+            if let Some(b) = badge {
+                seg = seg.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(th.badge_bg)
+                        .text_size(px(11.))
+                        .text_color(th.badge_fg)
+                        .child(b),
+                );
+            }
+            let tip = tip.clone();
+            seg = seg
+                .tooltip(move |_w, cx| tooltip_any(tip.clone(), th2.clone(), cx))
+                .on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| {
+                        a.view = v;
+                        cx.notify();
+                    });
+                });
+            inner = inner.child(seg);
+        }
+        track = track.child(inner);
+        track.into_any_element()
+    }
+
+    fn nav_title(&self, th: &Theme, title: &str, sub: &str, actions: &[(char, String, NavAct)], entity: &Entity<AppView>) -> AnyElement {
+        let mut row = div()
+            .h(px(30.))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .pl(px(14.))
+            .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).flex_none().child(title.to_string()));
+        if !sub.is_empty() {
+            row = row.child(div().ml(px(8.)).text_size(px(11.5)).text_color(th.faint).truncate().min_w_0().child(sub.to_string()));
+        }
+        row = row.child(div().flex_1());
+        for (i, (icon, tip, act)) in actions.iter().enumerate() {
+            let e = entity.clone();
+            let act = *act;
+            row = row.child(
+                icons::icon_button(("nav-title", i), *icon, tip, th, 22.0, 15.0, false).on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| a.nav_title_action(act, cx));
+                }),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn nav_title_action(&mut self, act: NavAct, cx: &mut Context<Self>) {
+        match act {
+            NavAct::GoFile => self.open_palette("", cx),
+            NavAct::RefreshFiles => {
+                self.reload_files();
+                cx.notify();
+            }
+            NavAct::CollapseTree => {
+                self.tree.collapse_all();
+                cx.notify();
+            }
+            NavAct::ToggleVars => {
+                self.outline.show_vars = !self.outline.show_vars;
+                cx.notify();
+            }
+        }
+    }
+
+    fn nav_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        match self.view {
+            View::Explorer => {
+                let sub = if self.no_folder {
+                    String::new()
+                } else if self.index_ready {
+                    format!("{} symbols", self.index.len())
+                } else {
+                    "indexing…".into()
+                };
+                let actions: Vec<(char, String, NavAct)> = if self.no_folder {
+                    vec![]
+                } else {
+                    vec![
+                        (icons::GO_TO_FILE, "Go to File…".into(), NavAct::GoFile),
+                        (icons::REFRESH, "Refresh".into(), NavAct::RefreshFiles),
+                        (icons::COLLAPSE_ALL, "Collapse Folders".into(), NavAct::CollapseTree),
+                    ]
+                };
+                let mut col = div().flex_1().min_h_0().flex().flex_col().child(self.nav_title(&th, &self.root_name().clone(), &sub, &actions, &entity));
+                if self.no_folder {
+                    col = col
+                        .child(div().px(px(14.)).pt(px(6.)).text_size(px(13.)).text_color(th.text_ui).child("No folder is open."))
+                        .child(div().h(px(10.)).flex_none());
+                    let e = entity.clone();
+                    col = col.child(
+                        div()
+                            .id("welcome-open-folder")
+                            .mx(px(14.))
+                            .h(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .bg(th.accent)
+                            .text_size(px(13.))
+                            .text_color(th.badge_fg)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(mul_alpha(th.accent, 0.85)))
+                            .child("Open Folder…")
+                            .on_click(move |_, _, cx| {
+                                let _ = e.update(cx, |a, cx| a.prompt_open_folder(cx));
+                            }),
+                    );
+                } else {
+                    let status = self.review.statuses();
+                    let active = self.active_doc.clone();
+                    col = col.child(self.tree.element(&th, active.as_deref(), &status, &entity));
+                }
+                let _ = window;
+                col.into_any_element()
+            }
+            View::Outline => {
+                let name = self.active_doc.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Outline".into());
+                let vars = if self.outline.show_vars { "Hide Variables" } else { "Show Variables" };
+                let here = {
+                    let syms = self.cached_syms.clone();
+                    panels::enclosing(&syms, self.cached_sym_line).last().map(|s| format!("in {}", s.name)).unwrap_or_default()
+                };
+                let mut col = div().flex_1().min_h_0().flex().flex_col();
+                col = col.child(self.nav_title(&th, &name, &here, &[(icons::SYMBOL_VARIABLE, vars.to_string(), NavAct::ToggleVars)], &entity));
+                let syms = (*self.cached_syms).clone();
+                let path = self.active_doc.clone();
+                let cur = self.active_doc.as_ref().map(|_| self.cached_sym_line);
+                col = col.child(self.outline.element(&th, &syms, cur, path, &entity));
+                col.into_any_element()
+            }
+            View::Search => {
+                let mut col = div().flex_1().min_h_0().flex().flex_col().pt(px(6.));
+                col = col.child(self.search.element(&th, &entity, cx));
+                col.into_any_element()
+            }
+            View::Scm => self.review.list_element(&th, &entity, cx),
+        }
+    }
+
+    fn nav_footer(&mut self, _window: &Window, cx: &mut Context<Self>, entity: &Entity<AppView>) -> AnyElement {
+        let th = self.theme.clone();
+        let mut foot = div()
+            .h(px(FOOTER_H))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .border_t_1()
+            .border_color(th.border);
+
+        // right side first (gear, terminal, cursor) — order in flex: left group then ml_auto right group
+        let mut left = div().flex().items_center().gap(px(2.)).min_w_0().flex_none();
+        if let Some(r) = self.review.repo.clone() {
+            let e = entity.clone();
+            let th_tip = th.clone();
+            let branch_tip = format!("{} — changes since merge-base with {}", r.branch, r.base);
+            left = left.child(
+                div()
+                    .id("foot-branch")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(4.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(th.hover))
+                    .child(icon_el(icons::GIT_BRANCH, 14.0, th.dim))
+                    .child(div().text_size(px(12.)).text_color(th.dim).truncate().child(SharedString::from(r.branch.clone())))
+                    .tooltip(move |_, cx| tooltip_any(branch_tip.clone(), th_tip.clone(), cx))
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| {
+                            a.show_view(View::Scm);
+                            cx.notify();
+                        });
+                    }),
+            );
+            let n = r.entries.len();
+            if n > 0 {
+                let e = entity.clone();
+                let th_tip2 = th.clone();
+                let changes_tip = format!("{n} changed files vs {}", r.base);
+                left = left.child(
+                    div()
+                        .id("foot-changes")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(22.))
+                        .px(px(4.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(th.hover))
+                        .child(icon_el(icons::DIFF, 14.0, th.git_modified))
+                        .child(div().text_size(px(12.)).text_color(th.git_modified).child(n.to_string()))
+                        .tooltip(move |_, cx| tooltip_any(changes_tip.clone(), th_tip2.clone(), cx))
+                        .on_click(move |_, _, cx| {
+                            let _ = e.update(cx, |a, cx| {
+                                a.show_view(View::Scm);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+        } else {
+            left = left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(4.))
+                    .child(icon_el(icons::ROOT_FOLDER, 14.0, th.dim))
+                    .child(div().text_size(px(12.)).text_color(th.dim).truncate().child(self.root_name())),
+            );
+        }
+        foot = foot.child(left);
+        foot = foot.child(div().flex_1());
+
+        if let Some(p) = self.active_doc.clone()
+            && let Some(ed_ent) = self.docs.get(&p).cloned()
+        {
+            let d = &ed_ent.read(cx).doc;
+            let (l, c) = d.line_col();
+            let mut pos = format!("{}:{}", l + 1, c + 1);
+            if let Some((a, b)) = d.selection() {
+                pos.push_str(&format!(" ({})", b - a));
+            }
+            let lang = self.syntax.find(&d.path, "").map(|s| s.name.clone()).unwrap_or_else(|| "Plain Text".into());
+            let unit = d.indent_unit();
+            let ind = if unit == "\t" { "Tabs".to_string() } else { format!("Spaces: {}", unit.len()) };
+            let tip = format!("Ln {}, Col {} — Go to Line\n{lang} · {} · UTF-8 · {ind}", l + 1, c + 1, if d.crlf { "CRLF" } else { "LF" });
+            let e = entity.clone();
+            let th_tip3 = th.clone();
+            let _ = &ed_ent;
+            foot = foot.child(
+                div()
+                    .id("foot-pos")
+                    .h(px(22.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(th.hover))
+                    .text_size(px(12.))
+                    .text_color(th.dim)
+                    .child(pos)
+                    .tooltip(move |_, cx| tooltip_any(tip.clone(), th_tip3.clone(), cx))
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| a.open_goto_line(cx));
+                    }),
+            );
+        }
+        {
+            let panel_on = self.panel_visible();
+            let e = entity.clone();
+            foot = foot.child(
+                icons::icon_button("foot-term", icons::TERMINAL, &format!("Toggle Terminal Panel ({})", key_label("⌘J")), &th, 22.0, 15.0, panel_on)
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| a.toggle_panel(cx));
+                    }),
+            );
+        }
+        {
+            let e = entity.clone();
+            let th_gear = th.clone();
+            foot = foot.child(
+                div()
+                    .id("foot-gear")
+                    .w(px(22.))
+                    .h(px(22.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(th.hover))
+                    .child(icon_el(icons::GEAR, 15.0, th.dim))
+                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let _ = e.update(cx, |a, cx| {
+                            let items = a.settings_menu_items();
+                            a.open_menu(ev.position, items, Some(360.0), cx);
+                        });
+                    })
+                    .tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx)),
+            );
+        }
+        foot.into_any_element()
+    }
+
+    // ── welcome ───────────────────────────────────────────────────────────────────
+
+    fn welcome_element(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        let no_folder = self.no_folder;
+        let w = 520.0f32;
+        let mut col = div().flex().flex_col().w(px(w));
+        col = col.child(
+            div()
+                .flex()
+                .items_end()
+                .gap(px(8.))
+                .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).child("slate"))
+                .child(div().pb(px(4.)).text_size(px(13.)).text_color(th.faint).child("jump to any symbol · review every change")),
+        );
+        col = col.child(div().h(px(18.)).flex_none());
+        let (icon, text, keys) = if no_folder {
+            (icons::FOLDER, "Open a folder…".to_string(), "⌘O")
+        } else {
+            (icons::SEARCH, "Go to a file, symbol or command…".to_string(), "⌘P")
+        };
+        {
+            let e = entity.clone();
+            col = col.child(
+                div()
+                    .id("welcome-field")
+                    .h(px(46.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .px(px(12.))
+                    .gap(px(10.))
+                    .rounded(px(10.))
+                    .bg(th.side)
+                    .border_1()
+                    .border_color(th.border)
+                    .cursor_pointer()
+                    .hover(|this| this.bg(th.line_hl))
+                    .child(icon_el(icon, 17.0, th.accent))
+                    .child(div().text_size(px(14.5)).text_color(th.dim).child(text))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(th.bg)
+                            .border_1()
+                            .border_color(th.border)
+                            .text_size(px(11.5))
+                            .text_color(th.dim)
+                            .child(key_label(keys)),
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| {
+                            if a.no_folder {
+                                a.prompt_open_folder(cx);
+                            } else {
+                                a.open_palette("", cx);
+                            }
+                        });
+                    }),
+            );
+        }
+        col = col.child(div().h(px(10.)).flex_none());
+        let chips: &[(&str, &str, &str)] = if no_folder {
+            &[("⌃`", "Terminal", "Terminal: New Terminal"), ("⌘⇧P", "Commands", "Commands")]
+        } else {
+            &[
+                ("⌘T", "Symbols", "Go to Symbol in Workspace"),
+                ("⌘⇧F", "Search", "Search: Find in Files"),
+                ("⌘⇧G", "Changes", "View: Show Changes"),
+                ("⌃`", "Terminal", "Terminal: New Terminal"),
+            ]
+        };
+        let mut chip_row = div().flex().flex_wrap().gap(px(8.));
+        for (i, &(keys, label, cmd)) in chips.iter().enumerate() {
+            let e = entity.clone();
+            let cmd = cmd.to_string();
+            chip_row = chip_row.child(
+                div()
+                    .id(("welcome-chip", i))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(th.border)
+                    .cursor_pointer()
+                    .hover(|this| this.bg(th.hover))
+                    .child(div().text_size(px(12.5)).text_color(th.text_ui).child(label.to_string()))
+                    .child(div().text_size(px(11.5)).text_color(th.dim).child(key_label(keys)))
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| {
+                            if cmd == "Commands" {
+                                a.palette.show_with(">", cx);
+                            } else {
+                                a.run_command(&cmd, cx);
+                            }
+                        });
+                    }),
+            );
+        }
+        col = col.child(chip_row);
+
+        let list_row = |this: &AppView, glyph_icon: char, glyph_col: Col, glyph_size: f32, name: &str, detail: &str, act: WelcomeListAct, entity: &Entity<AppView>, th: &Theme, idx: usize| -> AnyElement {
+            let _ = this;
+            let e = entity.clone();
+            let name = name.to_string();
+            let detail = detail.to_string();
+            div()
+                .id(("welcome-row", idx))
+                .h(px(28.))
+                .w_full()
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|this| this.bg(th.hover))
+                .child(icon_el(glyph_icon, glyph_size, glyph_col))
+                .child(div().text_size(px(13.5)).text_color(th.text_ui).flex_none().child(name))
+                .child(div().text_size(px(12.)).text_color(th.faint).truncate().child(detail))
+                .on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| match act.clone() {
+                        WelcomeListAct::Open(rel) => {
+                            let p = a.root.join(rel);
+                            a.open(&p, None, 0, true, cx);
+                        }
+                        WelcomeListAct::Folder(dir) => a.open_folder_path(&dir, cx),
+                    });
+                })
+                .into_any_element()
+        };
+
+        if !no_folder && !self.recent.is_empty() {
+            col = col
+                .child(div().mt(px(26.)).mb(px(4.)).text_size(px(11.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.faint).child("RECENT FILES"));
+            for (i, r) in self.recent.iter().take(7).enumerate() {
+                let (dir, name) = r.rsplit_once('/').unwrap_or(("", r));
+                let (g, gc) = icons::file_icon(name);
+                col = col.child(list_row(self, g, gc, 15.0, name, dir, WelcomeListAct::Open(r.clone()), &entity, &th, i));
+            }
+        }
+        let folders: Vec<PathBuf> = crate::platform::recent_workspaces().into_iter().filter(|p| *p != self.root).take(6).collect();
+        if !folders.is_empty() {
+            col = col.child(
+                div()
+                    .mt(px(26.))
+                    .mb(px(4.))
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(th.faint)
+                    .child(if no_folder { "RECENT FOLDERS" } else { "OTHER FOLDERS" }),
+            );
+            for (i, f) in folders.iter().enumerate() {
+                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.display().to_string());
+                let parent = f.parent().map(tilde).unwrap_or_default();
+                col = col.child(list_row(self, icons::FOLDER, th.dim, 15.0, &name, &parent, WelcomeListAct::Folder(f.clone()), &entity, &th, 100 + i));
+            }
+        }
+        col = col.child(div().mt(px(26.)).text_size(px(12.)).text_color(th.fainter).child("Drag a tab onto any edge to split it."));
+
+        div()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(80.))
+            .overflow_hidden()
+            .child(col)
+            .into_any_element()
+    }
+
+    // ── overlays ──────────────────────────────────────────────────────────────────
+
+    fn toast_element(&self) -> Option<AnyElement> {
+        let (msg, t) = self.status.as_ref()?;
+        let age = t.elapsed().as_secs_f32();
+        if age > 4.0 {
+            return None;
+        }
+        let a = if age > 3.5 { (4.0 - age) / 0.5 } else { 1.0 };
+        let th = &self.theme;
+        Some(
+            div()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(24.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(14.))
+                        .py(px(7.))
+                        .rounded(px(14.))
+                        .bg(mul_alpha(th.list_sel, a))
+                        .border_1()
+                        .border_color(mul_alpha(th.border_strong, a))
+                        .shadow_lg()
+                        .text_size(px(12.5))
+                        .text_color(mul_alpha(th.text, a))
+                        .child(msg.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn dialog_button(&self, id: &'static str, label: &str, primary: bool, entity: Entity<AppView>, act: DialogAct) -> AnyElement {
+        let th = self.theme.clone();
+        div()
+            .id(id)
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(if primary { th.accent } else { th.input })
+            .border_1()
+            .border_color(if primary { th.accent } else { th.border })
+            .text_size(px(13.))
+            .text_color(if primary { th.badge_fg } else { th.text })
+            .cursor_pointer()
+            .hover(|this| this.bg(if primary { mul_alpha(th.accent, 0.85) } else { th.hover }))
+            .child(label.to_string())
+            .on_click(move |_, _, cx| {
+                let _ = entity.update(cx, |a, cx| a.dialog_act(act.clone(), cx));
+            })
+            .into_any_element()
+    }
+
+    fn dialogs_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        if let Some(p) = self.confirm_close.clone() {
+            let name = self.rel(&p);
+            return div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000066))
+                .child(
+                    div()
+                        .w(px(380.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(16.))
+                        .rounded(px(8.))
+                        .bg(th.bg)
+                        .border_1()
+                        .border_color(th.border_strong)
+                        .shadow_lg()
+                        .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).child(format!("Save changes to {name}?")))
+                        .child(div().text_size(px(13.)).text_color(th.dim).child("Your changes will be lost if you don't save them."))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .pt(px(6.))
+                                .child(self.dialog_button("dlg-save", "Save", true, entity.clone(), DialogAct::CloseSave))
+                                .child(self.dialog_button("dlg-discard", "Don't Save", false, entity.clone(), DialogAct::CloseDiscard))
+                                .child(self.dialog_button("dlg-cancel", "Cancel", false, entity.clone(), DialogAct::CloseCancel)),
+                        ),
+                )
+                .into_any_element();
+        }
+        if self.confirm_quit {
+            let n = self.docs.values().filter(|e| e.read(cx).doc.dirty()).count();
+            return div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000066))
+                .child(
+                    div()
+                        .w(px(380.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(16.))
+                        .rounded(px(8.))
+                        .bg(th.bg)
+                        .border_1()
+                        .border_color(th.border_strong)
+                        .shadow_lg()
+                        .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).child(format!("{n} file(s) have unsaved changes.")))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .pt(px(6.))
+                                .child(self.dialog_button("dlg-saveall", "Save All & Quit", true, entity.clone(), DialogAct::QuitSaveAll))
+                                .child(self.dialog_button("dlg-quit", "Quit Without Saving", false, entity.clone(), DialogAct::QuitDiscard))
+                                .child(self.dialog_button("dlg-quit-cancel", "Cancel", false, entity.clone(), DialogAct::QuitCancel)),
+                        ),
+                )
+                .into_any_element();
+        }
+        div().into_any_element()
+    }
+
+    fn dialog_act(&mut self, act: DialogAct, cx: &mut Context<Self>) {
+        match act {
+            DialogAct::CloseSave => {
+                if let Some(p) = self.confirm_close.take() {
+                    self.save(&p, cx);
+                    let t = Tab::Editor(p);
+                    self.layout.remove_tab(&t);
+                    self.forget_tab(&t);
+                }
+            }
+            DialogAct::CloseDiscard => {
+                if let Some(p) = self.confirm_close.take()
+                    && let Some(e) = self.docs.get(&p).cloned()
+                {
+                    let _ = e.update(cx, |v, cx| {
+                        v.doc.saved_version = v.doc.version;
+                        cx.notify();
+                    });
+                    let t = Tab::Editor(p);
+                    self.layout.remove_tab(&t);
+                    self.forget_tab(&t);
+                }
+            }
+            DialogAct::CloseCancel => self.confirm_close = None,
+            DialogAct::QuitSaveAll => {
+                self.save_all(cx);
+                self.confirm_quit = false;
+                self.allow_quit = true;
+                close_self_window(cx);
+            }
+            DialogAct::QuitDiscard => {
+                self.confirm_quit = false;
+                self.allow_quit = true;
+                close_self_window(cx);
+            }
+            DialogAct::QuitCancel => self.confirm_quit = false,
+        }
+        cx.notify();
+    }
+
+    fn menu_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = &self.menu else { return div().into_any_element() };
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        let pos = menu.pos;
+        let items = menu.items.clone();
+        let height = menu.height;
+        let e_close = entity.clone();
+        let mut container = div()
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(230.))
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .bg(th.side)
+            .border_1()
+            .border_color(th.border)
+            .shadow_lg()
+            .p(px(4.))
+            .on_mouse_down_out(move |_, _, cx| {
+                let _ = e_close.update(cx, |a, cx| {
+                    a.menu = None;
+                    cx.notify();
+                });
+            });
+        let item_el = |label: &str, act: MenuAction, entity: Entity<AppView>, th: &Theme, off: usize| -> AnyElement {
+            if label == "—" {
+                return div().mx(px(6.)).my(px(4.)).h(px(1.)).bg(th.border).flex_none().into_any_element();
+            }
+            let e = entity.clone();
+            div()
+                .id(("menu-item", off))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .text_size(px(13.))
+                .text_color(th.text_ui)
+                .cursor_pointer()
+                .hover(|this| this.bg(th.hover))
+                .child(label.to_string())
+                .on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| a.apply_menu(act.clone(), cx));
+                })
+                .into_any_element()
+        };
+        if let Some(h) = height {
+            let items2 = items.clone();
+            let th2 = th.clone();
+            let e2 = entity.clone();
+            let list = uniform_list("menu-list", items2.len(), move |range, _w, _cx| {
+                let mut out = vec![];
+                for i in range {
+                    let (label, act) = &items2[i];
+                    if label == "—" {
+                        out.push(div().id(format!("menu-sep-{i}")).mx(px(6.)).my(px(4.)).h(px(1.)).bg(th2.border).flex_none());
+                        continue;
+                    }
+                    let e = e2.clone();
+                    let act = act.clone();
+                    out.push(
+                        div()
+                            .id(("menu-item", i))
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .px(px(8.))
+                            .rounded(px(4.))
+                            .text_size(px(13.))
+                            .text_color(th2.text_ui)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(th2.hover))
+                            .child(SharedString::from(label.clone()))
+                            .on_click(move |_, _, cx| {
+                                let _ = e.update(cx, |a, cx| a.apply_menu(act.clone(), cx));
+                            }),
+                    );
+                }
+                out
+            })
+            .w_full()
+            .h(px(h));
+            container = container.child(list);
+        } else {
+            for (i, (label, act)) in items.iter().enumerate() {
+                container = container.child(item_el(label, act.clone(), entity.clone(), &th, i));
+            }
+        }
+        container.into_any_element()
+    }
+
+    fn root_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging_nav {
+            let w = f32::from(window.bounds().size.width);
+            self.nav_width = (w - f32::from(ev.position.x) + 3.0).clamp(230.0, 560.0);
+            cx.notify();
+            return;
+        }
+        if let Some(d) = &self.dragging_split {
+            let container = d.container;
+            let id = d.id;
+            let ratio = if f32::from(container.right() - container.left()) > 0.0 && f32::from(container.bottom() - container.top()) > 0.0 {
+                // figure orientation from the node kind
+                let is_row = matches!(find_node(&self.layout, id).map(|n| n.kind), Some(NodeKind::Split { dir: Dir::Row, .. }));
+                if is_row {
+                    ((f32::from(ev.position.x - container.left())) / f32::from(container.right() - container.left())).clamp(0.08, 0.92)
+                } else {
+                    ((f32::from(ev.position.y - container.top())) / f32::from(container.bottom() - container.top())).clamp(0.08, 0.92)
+                }
+            } else {
+                0.5
+            };
+            fn set_ratio(node: &mut Node, id: u64, ratio: f32) {
+                match &mut node.kind {
+                    NodeKind::Split { ratio: r, a, b, .. } => {
+                        if node.id == id {
+                            *r = ratio;
+                        } else {
+                            set_ratio(a, id, ratio);
+                            set_ratio(b, id, ratio);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            set_ratio(&mut self.layout, id, ratio);
+            cx.notify();
+            return;
+        }
+        if let Some(tab) = self.dragging_tab.clone() {
+            let before = self.hover_edge;
+            self.set_dragging_from_move(tab, ev.position);
+            if before != self.hover_edge {
+                cx.notify();
+            }
+        }
+    }
+
+    fn app_action(&mut self, act: AppAct, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            AppAct::GoToFile => self.open_palette("", cx),
+            AppAct::GoToSymbolWs => self.open_palette("#", cx),
+            AppAct::GoToSymbolFile => self.open_file_symbols(cx),
+            AppAct::GoToLine => self.open_goto_line(cx),
+            AppAct::GoToDef => {
+                if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
+                    self.goto_definition(&w, cx);
+                }
+            }
+            AppAct::FindRefs => {
+                if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
+                    self.find_references(&w);
+                }
+            }
+            AppAct::FindInFiles => self.focus_search(cx),
+            AppAct::ShowFiles => self.show_view(View::Explorer),
+            AppAct::ShowChanges => self.show_view(View::Scm),
+            AppAct::ToggleNav => self.nav_visible = !self.nav_visible,
+            AppAct::TogglePanel => self.toggle_panel(cx),
+            AppAct::ZoomIn => self.set_font(self.settings.font_size + 1.0, cx),
+            AppAct::ZoomOut => self.set_font(self.settings.font_size - 1.0, cx),
+            AppAct::ZoomReset => self.set_font(13.5, cx),
+            AppAct::Save => {
+                if let Some(p) = self.active_doc.clone() {
+                    self.save(&p, cx);
+                }
+            }
+            AppAct::SaveAll => self.save_all(cx),
+            AppAct::CloseTab => {
+                if let Some(leaf) = self.focused_leaf
+                    && let Some(t) = self.layout.find_leaf(leaf).and_then(|l| l.active_tab())
+                {
+                    self.close_tab_cx(&t, cx);
+                } else if let Some(p) = self.active_doc.clone() {
+                    self.close_tab_cx(&Tab::Editor(p), cx);
+                }
+            }
+            AppAct::OpenFolder => self.prompt_open_folder(cx),
+            AppAct::NewTerminal => self.new_terminal(cx),
+            AppAct::FocusTerminal => self.focus_terminal(cx),
+            AppAct::HistoryBack => self.go_history(true, cx),
+            AppAct::HistoryFwd => self.go_history(false, cx),
+            AppAct::Quit => self.request_quit(window, cx),
+            AppAct::FindInFile => {
+                if let Some(p) = self.active_doc.clone()
+                    && let Some(e) = self.docs.get(&p).cloned()
+                {
+                    crate::editor::open_find_on(&e, false, cx);
+                }
+            }
+            AppAct::FindReplace => {
+                if let Some(p) = self.active_doc.clone()
+                    && let Some(e) = self.docs.get(&p).cloned()
+                {
+                    crate::editor::open_find_on(&e, true, cx);
+                }
+            }
+            AppAct::CmdPalette => self.palette.show_with(">", cx),
+        }
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiffAct {
+    PrevChange,
+    NextChange,
+    PrevFile,
+    NextFile,
+    ToggleViewed,
+    OpenInEditor,
+}
+
+#[derive(Clone)]
+enum DialogAct {
+    CloseSave,
+    CloseDiscard,
+    CloseCancel,
+    QuitSaveAll,
+    QuitDiscard,
+    QuitCancel,
+}
+
+#[derive(Clone)]
+enum WelcomeListAct {
+    Open(String),
+    Folder(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AppAct {
+    GoToFile,
+    GoToSymbolWs,
+    GoToSymbolFile,
+    GoToLine,
+    GoToDef,
+    FindRefs,
+    FindInFiles,
+    ShowFiles,
+    ShowChanges,
+    ToggleNav,
+    TogglePanel,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Save,
+    SaveAll,
+    CloseTab,
+    OpenFolder,
+    NewTerminal,
+    FocusTerminal,
+    HistoryBack,
+    HistoryFwd,
+    Quit,
+    FindInFile,
+    FindReplace,
+    CmdPalette,
+}
+
+fn tilde(p: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    match p.strip_prefix(&home) {
+        Ok(r) if !home.as_os_str().is_empty() => format!("~/{}", r.display()),
+        _ => p.display().to_string(),
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.pump(cx);
+        if !self.focus_lost_registered {
+            self.focus_lost_registered = true;
+            let sub = cx.on_focus_lost(window, |this: &mut AppView, window, cx| {
+                let fh = this.root_focus.clone();
+                window.focus(&fh, cx);
+            });
+            self._subs.push(sub);
+        }
+        let had_pending_focus = self.focus_editor.is_some() || self.focus_term.is_some() || self.palette.focus_pending || self.search.focus_pending;
+        // pending focus requests
+        if let Some(p) = self.focus_editor.take()
+            && let Some(e) = self.docs.get(&p).cloned()
+        {
+            let fh = e.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        }
+        if let Some(n) = self.focus_term.take()
+            && let Some(e) = self.terms.get(&n).cloned()
+        {
+            let fh = e.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        }
+        if self.palette.focus_pending {
+            self.palette.focus_pending = false;
+            let fh = self.palette.input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        }
+        if self.search.focus_pending {
+            self.search.focus_pending = false;
+            let fh = self.search.input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        }
+        // Focus fallback: GPUI blurs focus to *nothing* when clicking non-focusable UI
+        // (tree rows, buttons, tab pills...), which leaves the key context stack empty
+        // and makes global shortcuts (Cmd+P etc.) stop resolving. Whenever nothing we
+        // know about is focused, focus the root so app-level actions always dispatch.
+        if !had_pending_focus && window.focused(cx).is_none() {
+            let fh = self.root_focus.clone();
+            window.focus(&fh, cx);
+        }
+        // active doc / focused leaf from actual focus (visible editors only)
+        {
+            let mut all = vec![];
+            self.layout.collect_tabs(&mut all);
+            let mut seen_leaf: Vec<u64> = vec![];
+            for (leaf_id, tab) in &all {
+                if seen_leaf.contains(leaf_id) {
+                    continue;
+                }
+                if let Some(active) = self.layout.find_leaf(*leaf_id).and_then(|l| l.active_tab())
+                    && active == *tab
+                    && let Tab::Editor(p) = tab
+                    && let Some(e) = self.docs.get(p)
+                    && e.read(cx).focus_handle.is_focused(window)
+                {
+                    self.active_doc = Some(p.clone());
+                    self.focused_leaf = Some(*leaf_id);
+                }
+                seen_leaf.push(*leaf_id);
+            }
+        }
+        if self.focused_leaf.is_none() {
+            self.focused_leaf = Some(self.layout.first_leaf());
+        }
+        // review base input sync (once per Review instance)
+        if !self.base_synced
+            && let Some(repo) = &self.review.repo
+        {
+            let b = repo.base.clone();
+            self.review.set_base_text(&b, cx, false);
+            self.base_synced = true;
+        }
+
+        let th = self.theme.clone();
+        let entity = cx.entity();
+        let mut top_leaves = vec![];
+        self.layout.top_leaves(&mut top_leaves);
+        let top_left = self.layout.first_leaf();
+        let top_right = top_leaves.last().copied().unwrap_or(top_left);
+        // duplicate file names (tabs also show their folder)
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for (_, t) in self.all_tabs() {
+            if let Tab::Editor(p) = t {
+                *seen.entry(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).or_default() += 1;
+            }
+        }
+        let dupes: HashSet<String> = seen.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
+
+        let main_el = self.node_element(self.layout.id, top_left, top_right, &dupes, window, cx);
+
+        let mut root_el = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(th.window)
+            .key_context("Slate")
+            .track_focus(&self.root_focus)
+            .text_size(px(13.))
+            .text_color(th.text_ui)
+            .font_family(crate::icons::UI_FAMILY);
+
+        // app actions
+        macro_rules! app_on {
+            ($action:ty, $act:expr) => {{
+                let e = entity.clone();
+                root_el = root_el.on_action(move |_: &$action, window, cx| {
+                    let _ = e.update(cx, |a, cx| a.app_action($act, window, cx));
+                });
+            }};
+        }
+        app_on!(AppGoToFile, AppAct::GoToFile);
+        app_on!(AppGoToSymbolWs, AppAct::GoToSymbolWs);
+        app_on!(AppGoToSymbolFile, AppAct::GoToSymbolFile);
+        app_on!(AppGoToLine, AppAct::GoToLine);
+        app_on!(AppGoToDef, AppAct::GoToDef);
+        app_on!(AppFindRefs, AppAct::FindRefs);
+        app_on!(AppFindInFiles, AppAct::FindInFiles);
+        app_on!(AppShowFiles, AppAct::ShowFiles);
+        app_on!(AppShowChanges, AppAct::ShowChanges);
+        app_on!(AppToggleNav, AppAct::ToggleNav);
+        app_on!(AppTogglePanel, AppAct::TogglePanel);
+        app_on!(AppZoomIn, AppAct::ZoomIn);
+        app_on!(AppZoomOut, AppAct::ZoomOut);
+        app_on!(AppZoomReset, AppAct::ZoomReset);
+        app_on!(AppSave, AppAct::Save);
+        app_on!(AppSaveAll, AppAct::SaveAll);
+        app_on!(AppCloseTab, AppAct::CloseTab);
+        app_on!(AppOpenFolder, AppAct::OpenFolder);
+        app_on!(AppNewTerminal, AppAct::NewTerminal);
+        app_on!(AppFocusTerminal, AppAct::FocusTerminal);
+        app_on!(AppHistoryBack, AppAct::HistoryBack);
+        app_on!(AppHistoryFwd, AppAct::HistoryFwd);
+        app_on!(AppQuit, AppAct::Quit);
+        app_on!(AppFindInFile, AppAct::FindInFile);
+        app_on!(AppFindReplace, AppAct::FindReplace);
+        app_on!(AppCmdPalette, AppAct::CmdPalette);
+
+        // mouse: back/forward buttons, drag-split/nav tracking, tab drag tracking
+        {
+            let e = entity.clone();
+            root_el = root_el.on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), move |_, _, cx| {
+                let _ = e.update(cx, |a, cx| a.go_history(true, cx));
+            });
+            let e = entity.clone();
+            root_el = root_el.on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), move |_, _, cx| {
+                let _ = e.update(cx, |a, cx| a.go_history(false, cx));
+            });
+            let e = entity.clone();
+            root_el = root_el.on_mouse_move(move |ev, window, cx| {
+                let _ = e.update(cx, |a, cx| a.root_mouse_move(ev, window, cx));
+            });
+            let e = entity.clone();
+            root_el = root_el.on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let _ = e.update(cx, |a, cx| {
+                    a.dragging_nav = false;
+                    a.dragging_split = None;
+                    cx.notify();
+                });
+            });
+            let e = entity.clone();
+            root_el = root_el.on_drag_move::<TabDrag>(move |ev, _window, cx| {
+                let tab = ev.drag(cx).0.clone();
+                let pos = ev.event.position;
+                let _ = e.update(cx, |a, cx| {
+                    let before = (a.dragging_tab.is_some(), a.hover_edge);
+                    a.set_dragging_from_move(tab, pos);
+                    if before != (a.dragging_tab.is_some(), a.hover_edge) {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+
+        // main area
+        let mut main_div = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .pl(px(GAP))
+            .pb(px(GAP));
+        if !self.nav_visible {
+            main_div = main_div.pr(px(GAP));
+        }
+        main_div = main_div.child(main_el);
+        root_el = root_el.child(main_div);
+
+        if self.nav_visible {
+            root_el = root_el.child(self.navigator(window, cx));
+        }
+
+        // palette overlay
+        if self.palette.open {
+            let src = Sources { files: &self.files, index: &self.index, index_ready: self.index_ready, commands: COMMANDS, recent: &self.recent };
+            let top = (f32::from(window.bounds().size.height) * 0.16).clamp(40.0, 180.0);
+            let pal_el = self.palette.element(&th, &src, top, &entity, window, cx);
+            root_el = root_el.child(pal_el);
+        }
+
+        // menu, dialogs, toast
+        root_el = root_el.child(self.menu_element(cx));
+        root_el = root_el.child(self.dialogs_element(cx));
+        if let Some(t) = self.toast_element() {
+            root_el = root_el.child(t);
+        }
+
+        // empty layout (all closed): big slate wordmark + drag region
+        if self.all_tabs().is_empty() {
+            root_el = root_el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, move |ev, window, _cx| {
+                        if ev.click_count >= 2 {
+                            window.zoom_window();
+                        } else if ev.position.y < px(TAB_BAR_H) {
+                            window.start_window_move();
+                        }
+                    })
+                    .child(div().text_size(px(64.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.border).child("slate")),
+            );
+        }
+
+        root_el
+    }
+}
+
+/// Register all key bindings (editor/input/terminal/app contexts).
+pub fn bind_keys(cx: &mut GpuiApp) {
+    use crate::editor::*;
+    use crate::input::*;
+    let p = if MAC { "cmd" } else { "ctrl" };
+    let w = if MAC { "alt" } else { "ctrl" };
+    let mut bindings: Vec<KeyBinding> = vec![];
+    macro_rules! bind {
+        ($key:expr, $action:expr, $ctx:expr) => {
+            bindings.push(KeyBinding::new(Box::leak($key.into_boxed_str()), $action, $ctx))
+        };
+    }
+    // ── editor context ──
+    let ed = Some("SlateEditor");
+    bind!("left".to_string(), EdLeft, ed);
+    bind!("right".to_string(), EdRight, ed);
+    bind!("up".to_string(), EdUp, ed);
+    bind!("down".to_string(), EdDown, ed);
+    bind!("shift-left".to_string(), EdSelectLeft, ed);
+    bind!("shift-right".to_string(), EdSelectRight, ed);
+    bind!("shift-up".to_string(), EdSelectUp, ed);
+    bind!("shift-down".to_string(), EdSelectDown, ed);
+    bind!("pageup".to_string(), EdPageUp, ed);
+    bind!("pagedown".to_string(), EdPageDown, ed);
+    bind!("shift-pageup".to_string(), EdSelectPageUp, ed);
+    bind!("shift-pagedown".to_string(), EdSelectPageDown, ed);
+    bind!("home".to_string(), EdHome, ed);
+    bind!("end".to_string(), EdEnd, ed);
+    bind!("shift-home".to_string(), EdSelectHome, ed);
+    bind!("shift-end".to_string(), EdSelectEnd, ed);
+    bind!("backspace".to_string(), EdBackspace, ed);
+    bind!("delete".to_string(), EdDelete, ed);
+    bind!("enter".to_string(), EdEnter, ed);
+    bind!("tab".to_string(), EdTab, ed);
+    bind!("shift-tab".to_string(), EdShiftTab, ed);
+    bind!("escape".to_string(), EdEscape, ed);
+    bind!("f12".to_string(), EdGotoDef, ed);
+    bind!("shift-f12".to_string(), EdFindRefs, ed);
+    bind!("alt-up".to_string(), EdMoveLineUp, ed);
+    bind!("alt-down".to_string(), EdMoveLineDown, ed);
+    bind!(format!("{w}-left"), EdWordLeft, ed);
+    bind!(format!("{w}-right"), EdWordRight, ed);
+    bind!(format!("{w}-shift-left"), EdSelectWordLeft, ed);
+    bind!(format!("{w}-shift-right"), EdSelectWordRight, ed);
+    bind!(format!("{w}-backspace"), EdWordBackspace, ed);
+    bind!(format!("{w}-delete"), EdWordDelete, ed);
+    if MAC {
+        bind!(format!("{p}-up"), EdDocHome, ed);
+        bind!(format!("{p}-down"), EdDocEnd, ed);
+    }
+    bind!(format!("{p}-home"), EdDocHome, ed);
+    bind!(format!("{p}-end"), EdDocEnd, ed);
+    bind!(format!("{p}-shift-home"), EdSelectDocHome, ed);
+    bind!(format!("{p}-shift-end"), EdSelectDocEnd, ed);
+    if MAC {
+        bind!(format!("{p}-shift-up"), EdSelectDocHome, ed);
+        bind!(format!("{p}-shift-down"), EdSelectDocEnd, ed);
+    }
+    if MAC {
+        bind!(format!("{p}-left"), EdHome, ed);
+        bind!(format!("{p}-right"), EdEnd, ed);
+        bind!(format!("{p}-backspace"), EdLineBackspace, ed);
+    }
+    bind!(format!("{p}-enter"), EdInsertLineBelow, ed);
+    bind!(format!("{p}-shift-enter"), EdInsertLineAbove, ed);
+    bind!(format!("{p}-/"), EdToggleComment, ed);
+    bind!(format!("{p}-shift-k"), EdDeleteLine, ed);
+    bind!(format!("{p}-shift-d"), EdDuplicateLine, ed);
+    bind!(format!("{p}-]"), EdIndentLines, ed);
+    bind!(format!("{p}-["), EdOutdent, ed);
+    bind!(format!("{p}-l"), EdSelectLine, ed);
+    bind!(format!("{p}-a"), EdSelectAll, ed);
+    bind!(format!("{p}-z"), EdUndo, ed);
+    bind!(format!("{p}-shift-z"), EdRedo, ed);
+    bind!(format!("{p}-d"), EdNextOccurrence, ed);
+    bind!(format!("{p}-c"), EdCopy, ed);
+    bind!(format!("{p}-x"), EdCut, ed);
+    bind!(format!("{p}-v"), EdPaste, ed);
+    if !MAC {
+        bind!("ctrl-y".to_string(), EdRedo, ed);
+    }
+    // ── single-line input context ──
+    let inp = Some("SlateInput");
+    bind!("left".to_string(), InputLeft, inp);
+    bind!("right".to_string(), InputRight, inp);
+    bind!("shift-left".to_string(), InputSelectLeft, inp);
+    bind!("shift-right".to_string(), InputSelectRight, inp);
+    bind!("home".to_string(), InputHome, inp);
+    bind!("end".to_string(), InputEnd, inp);
+    bind!("shift-home".to_string(), InputSelectHome, inp);
+    bind!("shift-end".to_string(), InputSelectEnd, inp);
+    bind!("backspace".to_string(), InputBackspace, inp);
+    bind!("delete".to_string(), InputDelete, inp);
+    bind!("enter".to_string(), InputEnter, inp);
+    bind!("escape".to_string(), InputEscape, inp);
+    bind!(format!("{w}-left"), InputWordLeft, inp);
+    bind!(format!("{w}-right"), InputWordRight, inp);
+    bind!(format!("{w}-shift-left"), InputSelectWordLeft, inp);
+    bind!(format!("{w}-shift-right"), InputSelectWordRight, inp);
+    bind!(format!("{w}-backspace"), InputDeleteWordLeft, inp);
+    bind!(format!("{w}-delete"), InputDeleteWordRight, inp);
+    bind!(format!("{p}-backspace"), InputDeleteToStart, inp);
+    bind!(format!("{p}-a"), InputSelectAll, inp);
+    bind!(format!("{p}-c"), InputCopy, inp);
+    bind!(format!("{p}-x"), InputCut, inp);
+    bind!(format!("{p}-v"), InputPaste, inp);
+    bind!(format!("{p}-z"), InputUndo, inp);
+    bind!(format!("{p}-shift-z"), InputRedo, inp);
+    // ── terminal context ──
+    bind!(format!("{p}-v"), crate::terminal::TermPaste, Some("SlateTerminal"));
+    // ── app (root) context ──
+    bind!(format!("{p}-p"), AppGoToFile, None);
+    bind!(format!("{p}-t"), AppGoToSymbolWs, None);
+    bind!(format!("{p}-r"), AppGoToSymbolFile, None);
+    bind!("cmd-shift-o".to_string(), AppGoToSymbolFile, None);
+    bind!("ctrl-g".to_string(), AppGoToLine, None);
+    bind!(format!("f12"), AppGoToDef, None);
+    bind!("shift-f12".to_string(), AppFindRefs, None);
+    bind!(format!("{p}-shift-f"), AppFindInFiles, None);
+    bind!(format!("{p}-shift-e"), AppShowFiles, None);
+    bind!(format!("{p}-shift-g"), AppShowChanges, None);
+    bind!(format!("{p}-b"), AppToggleNav, None);
+    bind!(format!("{p}-j"), AppTogglePanel, None);
+    bind!(format!("{p}-="), AppZoomIn, None);
+    bind!(format!("{p}-shift-="), AppZoomIn, None);
+    bind!(format!("{p}-minus"), AppZoomOut, None);
+    bind!(format!("{p}-0"), AppZoomReset, None);
+    bind!(format!("{p}-s"), AppSave, None);
+    bind!(format!("alt-{p}-s"), AppSaveAll, None);
+    bind!(format!("{p}-w"), AppCloseTab, None);
+    bind!(format!("{p}-o"), AppOpenFolder, None);
+    bind!("ctrl-shift-`".to_string(), AppNewTerminal, None);
+    bind!("ctrl-`".to_string(), AppFocusTerminal, None);
+    bind!(format!("{p}-f"), AppFindInFile, None);
+    bind!(format!("alt-{p}-f"), AppFindReplace, None);
+    bind!(format!("{p}-shift-p"), AppCmdPalette, None);
+    bind!(format!("{p}-q"), AppQuit, None);
+    if MAC {
+        bind!("ctrl-minus".to_string(), AppHistoryBack, None);
+        bind!("ctrl-shift-minus".to_string(), AppHistoryFwd, None);
+    } else {
+        bind!("alt-left".to_string(), AppHistoryBack, Some("Slate"));
+        bind!("alt-right".to_string(), AppHistoryFwd, Some("Slate"));
+    }
+    cx.bind_keys(bindings);
+}
