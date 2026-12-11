@@ -17,6 +17,9 @@ pub struct Theme {
     /// Editor surface, active tabs, quick-input.
     pub bg: Col,
     pub panel: Col,
+    /// Outline of the main cards (editor/terminal panes, navigator panel):
+    /// a darker, quieter line than the generic `border` used by controls.
+    pub panel_border: Col,
     pub input: Col,
     pub line_hl: Col,
     pub hover: Col,
@@ -88,6 +91,7 @@ impl Theme {
             side: hex(0x1e1e1c),
             bg: hex(0x262624),
             panel: hex(0x1e1e1c),
+            panel_border: hex(0x2b2b29),
             input: hex(0x2a2a28),
             line_hl: hex(0x2e2e2c),
             hover: hex(0x2a2a28),
@@ -142,6 +146,7 @@ impl Theme {
             side: hex(0xf3f1ec),
             bg: hex(0xfbfaf7),
             panel: hex(0xf3f1ec),
+            panel_border: hex(0xcac3b3),
             input: hex(0xffffff),
             line_hl: hex(0xf1eee7),
             hover: hex(0xe9e6df),
@@ -195,6 +200,20 @@ impl Theme {
             (0.299 * r.r + 0.587 * r.g + 0.114 * r.b) * 255.0
         }).unwrap_or(0.0);
         if lum < 128.0 { Theme::warm_dark() } else { Theme::warm_light() }
+    }
+
+    /// Origin colour of the window frame gradient (the exposed background
+    /// around the cards) for a randomised hue in degrees. Kept very close
+    /// to the window tone in lightness and saturation, so any hue reads
+    /// as a faint glassy sheen at the corner rather than a coloured panel;
+    /// the gradient fades to `window` within a short distance.
+    pub fn frame_gradient_from(&self, hue_deg: f32) -> Col {
+        let h = (hue_deg.rem_euclid(360.0)) / 360.0;
+        if self.dark {
+            hsla(h, 0.14, 0.13, 1.0)
+        } else {
+            hsla(h, 0.20, 0.95, 1.0)
+        }
     }
 
     pub fn status(&self, s: char) -> Col {

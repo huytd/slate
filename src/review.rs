@@ -546,7 +546,7 @@ impl Review {
             .gap(px(4.))
             .px(px(12.))
             .child(icons::icon_el(icons::GIT_BRANCH, 14.0, th.dim))
-            .child(div().text_size(px(12.5)).text_color(th.text_ui).child(SharedString::from(repo.branch.clone())))
+            .child(div().text_size(px(12.5)).text_color(th.text_ui).truncate().min_w_0().child(SharedString::from(repo.branch.clone())))
             .child(icons::icon_el(icons::ARROW_LEFT, 12.0, th.faint))
             .child(
                 div()
@@ -617,7 +617,7 @@ impl Review {
                             .rounded(px(4.))
                             .hover(|this| this.bg(th.hover))
                             .child(div().w(px(16.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 14.0, th.text_ui)))
-                            .child(div().ml(px(4.)).text_size(px(13.)).text_color(if done { th.faint } else { th.text_ui }).truncate().child(SharedString::from(label.clone())));
+                            .child(div().ml(px(4.)).text_size(px(13.)).text_color(if done { th.faint } else { th.text_ui }).truncate().min_w_0().child(SharedString::from(label.clone())));
                         if done {
                             r = r.child(div().ml_auto().flex_none().pr(px(12.)).child(icons::icon_el(icons::CHECK, 13.0, th.git_added)));
                         } else {
@@ -677,7 +677,7 @@ impl Review {
                             r = r.hover(move |this| this.bg(hover));
                         }
                         r = r.child(div().w(px(24.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, mul_alpha(gc, if seen { 0.5 } else { 1.0 }))));
-                        let mut name_div = div().text_size(px(13.)).text_color(name_col).truncate().child(SharedString::from(name.clone()));
+                        let mut name_div = div().text_size(px(13.)).text_color(name_col).truncate().min_w_0().child(SharedString::from(name.clone()));
                         if seen {
                             name_div = name_div.line_through();
                         }
@@ -773,13 +773,13 @@ fn markers_for(fd: &FileDiff) -> HashMap<usize, Marker> {
 /// `salt` distinguishes element ids; action 0.. correspond to the caller's list.
 fn title_row_el(th: &Theme, title: &str, sub: &str, actions: &[(char, &str)], app: &Entity<AppView>, salt: u32) -> AnyElement {
     let mut row = div()
-        .h(px(30.))
+        .h(px(28.))
         .w_full()
         .flex()
         .items_center()
         .flex_none()
-        .pl(px(14.))
-        .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).flex_none().child(title.to_string()));
+        .pl(px(12.))
+        .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).truncate().min_w_0().child(title.to_string()));
     if !sub.is_empty() {
         row = row.child(div().ml(px(8.)).text_size(px(11.5)).text_color(th.faint).truncate().min_w_0().child(sub.to_string()));
     }

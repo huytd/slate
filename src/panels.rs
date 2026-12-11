@@ -222,7 +222,7 @@ impl FileTree {
                     let open = expanded.contains(rel);
                     row = row.child(twistie_el(open, &th));
                     let col = changed_dirs.get(rel).map(|s| th.status(*s)).unwrap_or(th.text_ui);
-                    row = row.child(div().ml(px(4.)).text_size(px(13.)).text_color(col).truncate().child(SharedString::from(name.clone())));
+                    row = row.child(div().ml(px(4.)).text_size(px(13.)).text_color(col).truncate().min_w_0().child(SharedString::from(name.clone())));
                     if changed_dirs.contains_key(rel) {
                         row = row.child(div().ml_auto().flex_none().w(px(6.)).h(px(6.)).rounded_full().bg(gpui::Hsla { a: col.a * 0.85, ..col }));
                     }
@@ -239,7 +239,7 @@ impl FileTree {
                     row = row.child(div().w(px(24.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, gc)));
                     let st = status.get(&root_dir.join(rel)).copied();
                     let col = st.map(|s| th.status(s)).unwrap_or(th.text_ui);
-                    row = row.child(div().text_size(px(13.)).text_color(col).truncate().child(SharedString::from(name.clone())));
+                    row = row.child(div().text_size(px(13.)).text_color(col).truncate().min_w_0().child(SharedString::from(name.clone())));
                     if let Some(s) = st {
                         row = row.child(div().ml_auto().flex_none().pr(px(8.)).text_size(px(12.)).text_color(col).child(s.to_string()));
                     }
@@ -314,7 +314,7 @@ impl Outline {
                 let mut row = row_el(&th, Some(i) == here, ("outline-row", i)).pl(px(10. + 16. + depth as f32 * INDENT));
                 row = row
                     .child(div().w(px(20.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, c)))
-                    .child(div().text_size(px(13.)).text_color(th.text_ui).truncate().child(SharedString::from((*s.name).to_string())));
+                    .child(div().text_size(px(13.)).text_color(th.text_ui).truncate().min_w_0().child(SharedString::from((*s.name).to_string())));
                 let click = open_action(&app_t, path.clone(), Some(s.line as usize), s.col as usize);
                 row = row.on_click(click);
                 items.push(row);
@@ -611,6 +611,8 @@ impl Search {
         head = head.child(
             div()
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .h(px(24.))
                 .flex()
                 .items_center()

@@ -12,20 +12,21 @@ A small, fast native code editor written in Rust. It has four main features:
 Built-in **Slate Warm** theme (other syntect themes are in the settings menu), Lucide icons.
 
 ```
-┌ ● ● ●  ‹ ›  (main.rs) (app.rs ×)          ⋯ │ Files  Changes 5  Outline  Search ┐
+┌ ● ● ●  ‹ ›  (main.rs) (app.rs ×)          ⋯ │ ▤ ≋ ≡ ⌕  rail on outer edge       ┐
 │ ╭─────────────────────────────────────────╮ │ ╭─────────────────────────────────╮ │
 │ │ editor                                  │ │ │ ▾ src                       3   │ │
 │ │                                         │ │ │   ▾ ui/widgets              2   │ │
 │ ╰─────────────────────────────────────────╯ │ │       button.rs             U   │ │
 │  (bash) (bash 2)                      + ⋯   │ │   editor.rs                 M   │ │
 │ ╭─────────────────────────────────────────╮ │ │                                 │ │
-│ │ terminal                                │ │ │ ⎇ feature  ≋ 5      12:4  ⌨  ☰  │ │
+│ │ terminal                                │ │ │ ⎇ feature  ≋ 5      12:4      │ │
 │ ╰─────────────────────────────────────────╯ │ ╰─────────────────────────────────╯ │
 └─────────────────────────────────────────────┴─────────────────────────────────────┘
 ```
 
-- **Tabs live in the title row.** Every tab group is a card whose pill tabs sit on the window background. On macOS the top-left group leaves room for the window buttons, then back / forward. Empty title-row space drags the window, and double-clicking it zooms. Each group has a **⋯** menu (Split Right, Split Down, Close Others, Close All, Reveal in Files). Terminal groups also have **+**.
-- **Navigator (left or right):** a segmented switch between **Files** (tree with git colours), **Changes** (the branch diff as a collapsible tree; see below), **Outline** (symbols in the current file, with the one around the cursor named in the header) and **Search** (find in files). Its footer shows the branch, the change count, the cursor position (hover for language, line endings and indentation; click for Go to Line), a left/right dock toggle, a terminal-panel toggle and the settings menu. ⌘B hides it, and a "‹ Files" pill in the title row brings it back. Drag the inner edge to resize; dock it on either side from the footer or the settings menu.
+- **Tabs live in the title row.** Every tab group is a card whose pill tabs sit on the window background. On macOS the top-left group leaves room for the window buttons, then back / forward. Empty title-row space drags the window, and double-clicking it zooms. Pills are compact: long names are ellipsised, and an unsaved editor shows a dot where the × sits. Each group has a **⋯** menu (Split Right, Split Down, Close Others, Close All, Reveal in Files). Terminal groups also have **+**.
+The exposed background around the cards — title band, side gutters and bottom strip — carries a very short, subtle diagonal gradient from a randomly tinted sidebar-side top corner (new hue each launch) fading quickly into the plain window colour, like a faint glass sheen; the cards carry a quiet, darker outline.
+- **Navigator (left or right):** an icon rail down its outer edge switches between **Files** (tree with git colours), **Changes** (the branch diff as a collapsible tree; see below; badge shows the change count), **Outline** (symbols in the current file, with the one around the cursor named in the header) and **Search** (find in files). The rail's bottom holds the terminal-panel toggle, a left/right dock toggle and the settings menu; clicking the active view's icon again hides the navigator. The panel footer is a slim status row: branch, change count and cursor position (hover for language, line endings and indentation; click for Go to Line). ⌘B hides it, and a "‹ Files" pill in the title row brings it back. Drag the inner edge to resize; dock it on either side from the rail or the settings menu.
 - **No status bar and no breadcrumb row.** Messages ("Saved", "Reloaded …") appear as a toast at the bottom of the editor area. The tab tooltip shows a file's path, and tabs whose names clash also show their folder.
 - **Palette:** a centred, Spotlight-style search field (⌘P files, ⌘T symbols, ⌘R symbols in this file, ⌘⇧P commands, ⌃G line).
 - **Terminal panel:** ⌘J hides it and keeps the shells running.

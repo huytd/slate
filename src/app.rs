@@ -1,13 +1,14 @@
 //! The application shell. Layout: our own split-tree of tab groups fills the window with their
-//! pill tabs in the title row; a navigator column on the right switches between Files, Changes,
-//! Outline and Search and ends in a footer (branch, cursor, terminal toggle, settings). Also
-//! global actions/shortcuts, navigation history and persistence.
+//! pill tabs in the title row; beside it a navigator column (icon rail + panel card) switches
+//! between Files, Changes, Outline and Search — the rail's bottom holds the terminal toggle,
+//! the dock-side toggle and settings, while the card footer is a slim status row (branch,
+//! cursor). Also global actions/shortcuts, navigation history and persistence.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, AnyView, App as GpuiApp, Bounds, ClipboardItem, Context, Div, Entity, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
@@ -112,6 +113,32 @@ pub fn key_label(s: &str) -> String {
         s.to_string()
     } else {
         s.replace('⌘', "Ctrl+").replace('⌥', "Alt+").replace('⌃', "Ctrl+").replace('⇧', "Shift+")
+    }
+}
+
+/// A randomised hue (0–360°) for the frame gradient, seeded per window from
+/// the clock, pid and workspace path (xorshift64*) so each launch tints the
+/// sidebar-side corner differently.
+fn random_hue(root: &Path) -> f32 {
+    let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x2545_f491);
+    seed ^= (std::process::id() as u64) << 32;
+    for b in root.as_os_str().as_encoded_bytes() {
+        seed = seed.wrapping_mul(0x100_0000_01b3).wrapping_add(*b as u64 + 0x9e37);
+    }
+    seed ^= seed >> 12;
+    seed ^= seed << 25;
+    seed ^= seed >> 27;
+    let v = seed.wrapping_mul(0x2545_f4914f6cdd1d);
+    ((v >> 11) % 3600) as f32 / 10.0
+}
+
+/// Trim `s` to at most `max` chars, ending in an ellipsis when cut.
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
     }
 }
 
@@ -276,14 +303,19 @@ fn default_layout() -> Node {
     }
 }
 
+/// Tab row height: GAP above and below the pills, matching the 6px frame
+/// padding on the other sides (pill top = card top − GAP).
 const TAB_BAR_H: f32 = 36.0;
-const PILL_TOP: f32 = 4.0;
-const PILL_H: f32 = 26.0;
+const PILL_TOP: f32 = 0.0;
+const PILL_H: f32 = 24.0;
 const GAP: f32 = 6.0;
 const TRAFFIC_W: f32 = if MAC { 72.0 } else { 4.0 };
 const NAV_BTNS_W: f32 = 52.0;
-const FOOTER_H: f32 = 30.0;
-const SHOW_NAV_W: f32 = 98.0;
+const FOOTER_H: f32 = 26.0;
+/// Width of the navigator's icon rail (view switchers + bottom actions).
+const NAV_RAIL_W: f32 = 40.0;
+/// Narrowest navigator the drag handle allows (rail + a still-usable panel).
+const NAV_MIN_W: f32 = 264.0;
 
 fn toolbar_w(active: Option<&Tab>) -> f32 {
     match active {
@@ -417,6 +449,9 @@ pub struct AppView {
     allow_quit: bool,
     nav_visible: bool,
     nav_width: f32,
+    /// Randomised hue (degrees) of the frame gradient's origin colour,
+    /// picked once per window at startup.
+    frame_hue: f32,
     dragging_nav: bool,
     view: View,
     hidden_panel: Vec<Tab>,
@@ -484,6 +519,7 @@ impl AppView {
         review.style_base_input(&theme0, cx);
         let review_focus = cx.focus_handle();
         let root_focus = cx.focus_handle();
+        let frame_hue = random_hue(&root);
 
         let mut app = AppView {
             tree: FileTree::new(&root),
@@ -526,7 +562,8 @@ impl AppView {
             confirm_quit: false,
             allow_quit: false,
             nav_visible: true,
-            nav_width: 300.0,
+            nav_width: 312.0,
+            frame_hue,
             dragging_nav: false,
             view: View::Explorer,
             hidden_panel: vec![],
@@ -1925,14 +1962,18 @@ impl AppView {
         .into_any_element()
     }
 
-    fn tab_label(&self, tab: &Tab, active: bool, dupes: &HashSet<String>, cx: &GpuiApp) -> (Option<(char, Col, f32)>, String, Col, bool, Option<(String, Col)>) {
+    /// (icon, label, colour, italic, suffix, dirty) for a tab pill. Editor
+    /// labels are ellipsised past ~30 chars so one long file name can't hog
+    /// the tab row; unsaved edits are reported separately so the pill can
+    /// show a dot in place of the close button.
+    fn tab_label(&self, tab: &Tab, active: bool, dupes: &HashSet<String>, cx: &GpuiApp) -> (Option<(char, Col, f32)>, String, Col, bool, Option<(String, Col)>, bool) {
         let th = &self.theme;
         let col = if active { th.text } else { th.faint };
         match tab {
-            Tab::Welcome => (Some((icons::SPARKLE, th.accent, 14.0)), "Welcome".into(), col, true, None),
+            Tab::Welcome => (Some((icons::SPARKLE, th.accent, 14.0)), "Welcome".into(), col, true, None, false),
             Tab::Review => {
                 let t = self.review.title();
-                (Some((icons::DIFF, th.git_modified, 14.0)), t.trim_start_matches("Δ ").to_string(), col, false, Some(("  diff".into(), th.faint)))
+                (Some((icons::DIFF, th.git_modified, 14.0)), ellipsize(t.trim_start_matches("Δ "), 30), col, false, Some(("  diff".into(), th.faint)), false)
             }
             Tab::Editor(p) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1950,13 +1991,12 @@ impl AppView {
                 } else {
                     String::new()
                 };
-                let suffix = format!("{dir}{}", if dirty { " ●" } else { "" });
-                (Some((g, gc, 15.0)), name, col, false, (!suffix.is_empty()).then_some((suffix, th.faint)))
+                (Some((g, gc, 15.0)), ellipsize(&name, 30), col, false, (!dir.is_empty()).then_some((dir, th.faint)), dirty)
             }
             Tab::Terminal(n) => {
                 let shell = std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "terminal".into());
                 let label = if *n > 1 { format!("{shell} {n}") } else { shell };
-                (Some((icons::TERMINAL, col, 14.0)), label, col, false, None)
+                (Some((icons::TERMINAL, col, 14.0)), label, col, false, None, false)
             }
         }
     }
@@ -2102,7 +2142,7 @@ impl AppView {
         let mut pills = div().id("tab-pills-scroll").flex_1().min_w_0().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll();
         for (i, tab) in tabs.iter().enumerate() {
             let is_active = i == active;
-            let (icon, label, col, italic, suffix) = self.tab_label(tab, is_active, dupes, cx);
+            let (icon, label, col, italic, suffix, dirty) = self.tab_label(tab, is_active, dupes, cx);
             let bg = if is_active {
                 if is_term_group {
                     th.side
@@ -2122,7 +2162,7 @@ impl AppView {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .px(px(8.))
+                .px(px(7.))
                 .rounded(px(6.))
                 .cursor_pointer()
                 .bg(bg)
@@ -2130,13 +2170,13 @@ impl AppView {
             if let Some((g, gc, gs)) = icon {
                 pill = pill.child(icon_el(g, gs, gc));
             }
-            let mut label_el = div().text_size(px(13.)).text_color(col).flex_none().child(label.clone());
+            let mut label_el = div().text_size(px(12.5)).text_color(col).min_w_0().truncate().child(label.clone());
             if italic {
                 label_el = label_el.italic();
             }
             pill = pill.child(label_el);
             if let Some((suf, sc)) = suffix {
-                pill = pill.child(div().text_size(px(13.)).text_color(sc).flex_none().child(suf));
+                pill = pill.child(div().text_size(px(12.5)).text_color(sc).flex_none().child(suf));
             }
             // close button
             {
@@ -2154,7 +2194,12 @@ impl AppView {
                         .justify_center()
                         .rounded(px(4.))
                         .hover(|this| this.bg(th.border_strong))
-                        .child(icon_el(icons::CLOSE, 11.0, th.faint))
+                        .child(if dirty {
+                            // unsaved edits: a dot where the × sits (still closes)
+                            div().w(px(8.)).h(px(8.)).rounded_full().bg(th.accent).into_any_element()
+                        } else {
+                            icon_el(icons::CLOSE, 11.0, th.faint).into_any_element()
+                        })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = e.update(cx, |a, cx| a.close_tab_cx(&t, cx));
@@ -2235,7 +2280,7 @@ impl AppView {
             tabbar = tabbar.child(
                 div()
                     .id("show-nav-pill")
-                    .w(px(SHOW_NAV_W))
+                    .px(px(8.))
                     .h(px(24.))
                     .flex_none()
                     .mr(px(2.))
@@ -2346,7 +2391,7 @@ impl AppView {
             .w_full()
             .rounded(px(8.))
             .border_1()
-            .border_color(th.border)
+            .border_color(th.panel_border)
             .bg(body_bg)
             .overflow_hidden();
         body = body.child(div().absolute().inset_0().child(self.bounds_recorder(&entity, leaf_id, true)));
@@ -2817,14 +2862,13 @@ impl AppView {
             col = col.child(handle);
         }
 
-        // switcher in the title row; leave room for the macOS traffic lights when
-        // the navigator is the leftmost column.
-        let sw = self.nav_switcher(&th, &entity);
-        if left && MAC {
-            col = col.child(div().h(px(TAB_BAR_H)).w_full().flex_none().flex_col().pl(px(TRAFFIC_W)).child(sw));
-        } else {
-            col = col.child(sw);
-        }
+        // The rail runs the full height of the window (the frame gradient
+        // sits behind the macOS traffic lights when the navigator is
+        // leftmost, with the buttons starting below them — see nav_rail);
+        // only the panel card leaves room for the traffic lights, starting below the
+        // title row so its header lines up with the editor tab row instead
+        // of sitting a whole switcher row below it.
+        let rail = self.nav_rail(&th, &entity);
 
         // card
         let mut card = div()
@@ -2834,44 +2878,52 @@ impl AppView {
             .flex_col()
             .rounded(px(8.))
             .border_1()
-            .border_color(th.border)
+            .border_color(th.panel_border)
             .bg(th.side)
             .overflow_hidden();
         card = card.child(self.nav_body(window, cx));
         card = card.child(self.nav_footer(window, cx, &entity));
-        col.child(card).into_any_element()
+        let mut panel = div().flex_1().min_w_0().min_h_0().flex().flex_col();
+        if left && MAC {
+            panel = panel.pt(px(TAB_BAR_H));
+        }
+        let panel = panel.child(card);
+        let mut row = div().flex_1().min_h_0().min_w_0().flex().flex_row().gap(px(6.));
+        row = if left { row.child(rail).child(panel) } else { row.child(panel).child(rail) };
+        col.child(row).into_any_element()
     }
 
-    fn nav_switcher(&mut self, th: &Theme, entity: &Entity<AppView>) -> AnyElement {
+    /// Icon rail on the navigator's outer edge: the four views on top, then
+    /// (bottom-aligned) the terminal toggle, the dock-side toggle and
+    /// settings. It sits on the window frame gradient (root background).
+    /// Fixed-width icons only — a row of labelled segments could not
+    /// shrink below its text width and
+    /// spilled over the editor tabs at narrow panel widths; the rail fits
+    /// at any width. Clicking the active view's icon again hides the
+    /// navigator (⌘B or the title-row pill brings it back).
+    fn nav_rail(&mut self, th: &Theme, entity: &Entity<AppView>) -> AnyElement {
         let n_changes = self.review.repo.as_ref().map(|r| r.entries.len()).unwrap_or(0);
-        let items: [(View, char, &str, String); 4] = [
-            (View::Explorer, icons::FILES, "Files", format!("Files ({})", key_label("⌘⇧E"))),
-            (View::Scm, icons::SOURCE_CONTROL, "Changes", format!("Changes ({})", key_label("⌘⇧G"))),
-            (View::Outline, icons::LIST_TREE, "Outline", "Symbols in this file".into()),
-            (View::Search, icons::SEARCH, "Search", format!("Find in Files ({})", key_label("⌘⇧F"))),
+        let items: [(View, char, String); 4] = [
+            (View::Explorer, icons::FILES, format!("Files ({})", key_label("⌘⇧E"))),
+            (View::Scm, icons::SOURCE_CONTROL, format!("Changes ({})", key_label("⌘⇧G"))),
+            (View::Outline, icons::LIST_TREE, "Outline — symbols in this file".into()),
+            (View::Search, icons::SEARCH, format!("Find in Files ({})", key_label("⌘⇧F"))),
         ];
-        let compact = self.nav_width < 300.0;
-        let mut track = div()
-            .h(px(TAB_BAR_H))
-            .w_full()
+        let left = self.settings.nav_left;
+        let mut rail = div()
+            .w(px(NAV_RAIL_W))
             .flex_none()
             .flex()
-            .items_center()
-            .px(px(2.))
-            .pt(px(PILL_TOP))
-            .pb(px(TAB_BAR_H - PILL_TOP - PILL_H));
-        let mut inner = div()
-            .flex_1()
-            .h(px(26.))
-            .flex()
+            .flex_col()
             .items_center()
             .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(th.border)
-            .bg(th.side);
-        for (v, icon, text, tip) in items {
+            .overflow_hidden();
+        if left && MAC {
+            // buttons start below the traffic lights; the frame gradient
+            // itself runs behind them to the top of the window
+            rail = rail.pt(px(TAB_BAR_H));
+        }
+        for (v, icon, tip) in items {
             let on = self.view == v;
             let badge = if v == View::Scm && n_changes > 0 {
                 Some(if n_changes > 99 { "99+".to_string() } else { n_changes.to_string() })
@@ -2879,67 +2931,114 @@ impl AppView {
                 None
             };
             let e = entity.clone();
-            let th2 = th.clone();
-            let mut seg = div()
-                .id(format!("nav-seg-{}", v as u8))
-                .flex_1()
-                .h_full()
+            let mut wrap = div()
+                .relative()
+                .w(px(32.))
+                .h(px(32.))
+                .flex_none()
                 .flex()
                 .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .px(px(4.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_size(px(12.5));
+                .justify_center();
             if on {
-                seg = seg.bg(th.list_sel).text_color(th.text);
-            } else {
-                seg = seg.text_color(th.faint).hover(|this| this.bg(th.hover).text_color(th2.text_ui));
+                // accent bar on the rail's outer edge
+                let mut bar = div().absolute().top(px(8.)).w(px(3.)).h(px(16.)).rounded_full().bg(th.accent);
+                bar = if left { bar.left(px(-4.)) } else { bar.right(px(-4.)) };
+                wrap = wrap.child(bar);
             }
-            seg = seg.child(icon_el(icon, 14.0, if on { th.text } else { th.faint }));
-            if !compact || on {
-                seg = seg.child(div().flex_none().truncate().child(text.to_string()));
-            }
+            wrap = wrap.child(
+                icons::icon_button(format!("nav-seg-{}", v as u8), icon, &tip, th, 32.0, 17.0, on).on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| {
+                        if a.view == v {
+                            a.nav_visible = false;
+                        } else {
+                            a.view = v;
+                        }
+                        cx.notify();
+                    });
+                }),
+            );
             if let Some(b) = badge {
-                seg = seg.child(
+                wrap = wrap.child(
                     div()
+                        .absolute()
+                        .top(px(0.))
+                        .right(px(0.))
                         .flex_none()
-                        .px(px(5.))
-                        .h(px(16.))
+                        .px(px(4.))
+                        .h(px(15.))
                         .flex()
                         .items_center()
-                        .rounded(px(8.))
+                        .rounded_full()
                         .bg(th.badge_bg)
-                        .text_size(px(11.))
+                        .text_size(px(10.))
                         .text_color(th.badge_fg)
                         .child(b),
                 );
             }
-            let tip = tip.clone();
-            seg = seg
-                .tooltip(move |_w, cx| tooltip_any(tip.clone(), th2.clone(), cx))
-                .on_click(move |_, _, cx| {
-                    let _ = e.update(cx, |a, cx| {
-                        a.view = v;
-                        cx.notify();
-                    });
-                });
-            inner = inner.child(seg);
+            rail = rail.child(wrap);
         }
-        track = track.child(inner);
-        track.into_any_element()
+        rail = rail.child(div().flex_1());
+        {
+            let panel_on = self.panel_visible();
+            let e = entity.clone();
+            rail = rail.child(
+                icons::icon_button("rail-term", icons::TERMINAL, &format!("Toggle Terminal Panel ({})", key_label("⌘J")), th, 32.0, 17.0, panel_on)
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| a.toggle_panel(cx));
+                    }),
+            );
+        }
+        {
+            let e = entity.clone();
+            let (icon, tip) = if left {
+                (icons::LAYOUT_SIDEBAR_RIGHT, "Dock Navigator Right")
+            } else {
+                (icons::LAYOUT_SIDEBAR_LEFT, "Dock Navigator Left")
+            };
+            rail = rail.child(
+                icons::icon_button("rail-dock", icon, tip, th, 32.0, 17.0, false).on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| a.set_nav_side(!left, cx));
+                }),
+            );
+        }
+        {
+            let e = entity.clone();
+            let th_gear = th.clone();
+            rail = rail.child(
+                div()
+                    .id("rail-gear")
+                    .w(px(32.))
+                    .h(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(th.hover))
+                    .child(icon_el(icons::GEAR, 17.0, th.dim))
+                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let _ = e.update(cx, |a, cx| {
+                            let items = a.settings_menu_items();
+                            a.open_menu(ev.position, items, Some(360.0), cx);
+                        });
+                    })
+                    .tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx)),
+            );
+        }
+        rail.into_any_element()
     }
 
     fn nav_title(&self, th: &Theme, title: &str, sub: &str, actions: &[(char, String, NavAct)], entity: &Entity<AppView>) -> AnyElement {
         let mut row = div()
-            .h(px(30.))
+            .h(px(28.))
             .w_full()
             .flex_none()
             .flex()
             .items_center()
-            .pl(px(14.))
-            .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).flex_none().child(title.to_string()));
+            .pl(px(12.))
+            .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).truncate().min_w_0().child(title.to_string()));
         if !sub.is_empty() {
             row = row.child(div().ml(px(8.)).text_size(px(11.5)).text_color(th.faint).truncate().min_w_0().child(sub.to_string()));
         }
@@ -3066,8 +3165,10 @@ impl AppView {
             .border_t_1()
             .border_color(th.border);
 
-        // right side first (gear, terminal, cursor) — order in flex: left group then ml_auto right group
-        let mut left = div().flex().items_center().gap(px(2.)).min_w_0().flex_none();
+        // Slim status row: branch + change count on the left (they truncate
+        // rather than push the cursor position out), cursor position on the
+        // right. Terminal/dock/settings live on the rail now.
+        let mut left = div().flex().items_center().gap(px(2.)).min_w_0().flex_1();
         if let Some(r) = self.review.repo.clone() {
             let e = entity.clone();
             let th_tip = th.clone();
@@ -3076,6 +3177,7 @@ impl AppView {
                 div()
                     .id("foot-branch")
                     .flex()
+                    .min_w_0()
                     .items_center()
                     .gap(px(4.))
                     .h(px(22.))
@@ -3084,7 +3186,7 @@ impl AppView {
                     .cursor_pointer()
                     .hover(|this| this.bg(th.hover))
                     .child(icon_el(icons::GIT_BRANCH, 14.0, th.dim))
-                    .child(div().text_size(px(12.)).text_color(th.dim).truncate().child(SharedString::from(r.branch.clone())))
+                    .child(div().text_size(px(12.)).text_color(th.dim).truncate().min_w_0().child(SharedString::from(r.branch.clone())))
                     .tooltip(move |_, cx| tooltip_any(branch_tip.clone(), th_tip.clone(), cx))
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| {
@@ -3129,11 +3231,10 @@ impl AppView {
                     .h(px(22.))
                     .px(px(4.))
                     .child(icon_el(icons::ROOT_FOLDER, 14.0, th.dim))
-                    .child(div().text_size(px(12.)).text_color(th.dim).truncate().child(self.root_name())),
+                    .child(div().text_size(px(12.)).text_color(th.dim).truncate().min_w_0().child(self.root_name())),
             );
         }
         foot = foot.child(left);
-        foot = foot.child(div().flex_1());
 
         if let Some(p) = self.active_doc.clone()
             && let Some(ed_ent) = self.docs.get(&p).cloned()
@@ -3154,6 +3255,7 @@ impl AppView {
             foot = foot.child(
                 div()
                     .id("foot-pos")
+                    .flex_none()
                     .h(px(22.))
                     .px(px(6.))
                     .flex()
@@ -3168,57 +3270,6 @@ impl AppView {
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| a.open_goto_line(cx));
                     }),
-            );
-        }
-        {
-            let nav_left = self.settings.nav_left;
-            let e = entity.clone();
-            let (icon, tip) = if nav_left {
-                (icons::LAYOUT_SIDEBAR_RIGHT, "Dock Navigator Right")
-            } else {
-                (icons::LAYOUT_SIDEBAR_LEFT, "Dock Navigator Left")
-            };
-            foot = foot.child(
-                icons::icon_button("foot-dock", icon, tip, &th, 22.0, 15.0, false)
-                    .on_click(move |_, _, cx| {
-                        let _ = e.update(cx, |a, cx| a.set_nav_side(!nav_left, cx));
-                    }),
-            );
-        }
-        {
-            let panel_on = self.panel_visible();
-            let e = entity.clone();
-            foot = foot.child(
-                icons::icon_button("foot-term", icons::TERMINAL, &format!("Toggle Terminal Panel ({})", key_label("⌘J")), &th, 22.0, 15.0, panel_on)
-                    .on_click(move |_, _, cx| {
-                        let _ = e.update(cx, |a, cx| a.toggle_panel(cx));
-                    }),
-            );
-        }
-        {
-            let e = entity.clone();
-            let th_gear = th.clone();
-            foot = foot.child(
-                div()
-                    .id("foot-gear")
-                    .w(px(22.))
-                    .h(px(22.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(th.hover))
-                    .child(icon_el(icons::GEAR, 15.0, th.dim))
-                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                        cx.stop_propagation();
-                        let _ = e.update(cx, |a, cx| {
-                            let items = a.settings_menu_items();
-                            a.open_menu(ev.position, items, Some(360.0), cx);
-                        });
-                    })
-                    .tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx)),
             );
         }
         foot.into_any_element()
@@ -3674,9 +3725,9 @@ impl AppView {
         if self.dragging_nav {
             let w = f32::from(window.bounds().size.width);
             self.nav_width = if self.settings.nav_left {
-                (f32::from(ev.position.x) + 3.0).clamp(230.0, 560.0)
+                (f32::from(ev.position.x) + 3.0).clamp(NAV_MIN_W, 560.0)
             } else {
-                (w - f32::from(ev.position.x) + 3.0).clamp(230.0, 560.0)
+                (w - f32::from(ev.position.x) + 3.0).clamp(NAV_MIN_W, 560.0)
             };
             cx.notify();
             return;
@@ -3944,12 +3995,24 @@ impl Render for AppView {
 
         let main_el = self.node_element(self.layout.id, top_left, top_right, &dupes, window, cx);
 
+        // The exposed window background around the cards (top title band,
+        // side gutters + rail, bottom strip) is a diagonal frame gradient:
+        // a randomised tint at the sidebar-side top corner (135° = →↘ when
+        // docked left, 225° = →↙ mirrored when docked right) fading into
+        // the plain window colour by ~10% of the diagonal — a very short,
+        // subtle glassy sheen hugging the corner, not a wash across the
+        // whole window. Cards/panels are opaque and cover it.
+        let frame_grad = gpui::linear_gradient(
+            if self.settings.nav_left { 135.0 } else { 225.0 },
+            gpui::linear_color_stop(th.frame_gradient_from(self.frame_hue), 0.0),
+            gpui::linear_color_stop(th.window, 0.10),
+        );
         let mut root_el = div()
             .relative()
             .size_full()
             .flex()
             .flex_row()
-            .bg(th.window)
+            .bg(frame_grad)
             .key_context("Slate")
             .track_focus(&self.root_focus)
             .text_size(px(13.))
