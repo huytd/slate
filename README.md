@@ -3,7 +3,7 @@
 A small, fast native code editor written in Rust. It has four main features:
 
 - **Jump to any symbol.** Functions, types, methods, constants and variables, with no LSP. A single ripgrep pass indexes the workspace, then a per-language regex table extracts names and kinds.
-- **Terminal panes.** Real PTY shells (alacritty_terminal) with 256/true colour, alternate screen (vim, less, htop), mouse selection and scrollback. A terminal tab closes when its shell exits.
+- **Terminal panes.** Real PTY shells (libghostty-vt) with 256/true colour, alternate screen (vim, less, htop), Kitty keyboard/graphics, mouse reporting (all buttons, via the lib's encoders), scrollback search (⌘F), OSC 133 prompt jumps (⌘↑/⌘↓) and OSC 7 cwd inheritance for new panes, vi copy-mode (⌃⇧Space), per-pane zoom (⌘= / ⌘- / ⌘0), a right-click menu, clickable OSC 8 and plain-text links (⌘-click), and IME composition. An exited shell's tab stays open showing `[process exited]` until closed. Panes report `TERM_PROGRAM=slate` (plus `TERM_PROGRAM_VERSION`), so shell-integration scripts keyed on other terminals' names won't fire.
 - **Drag-and-drop layout.** Every panel is a tab. Drag a tab to split any edge or stack tabs. The layout is saved per workspace.
 - **Branch review.** Shows the merge-base of your base branch against the working tree: every commit on the branch plus staged, unstaged and untracked changes. Each changed file opens as an editable view of the working file with added/modified/deleted gutter markers and line tints; a diff button switches to the full-file unified diff with word-level highlights. Open files also get the same gutter markers against the base.
 
@@ -80,7 +80,7 @@ How the app behaves:
 - On macOS, GPUI compiles its Metal shaders at build time: run `xcodebuild -downloadComponent MetalToolchain`
   once if `cargo build` fails with "missing Metal Toolchain". The built app needs macOS 12 or later.
 
-**Font:** The code font is the first one found among JetBrains Mono, Fira Code, Cascadia Code, SF Mono, Menlo and DejaVu Sans Mono. Set `SLATE_FONT=/path/to/font.ttf` to choose a different one.
+**Font:** The code font is the first one found among the Nerd Font variants of JetBrains Mono / Fira Code / Cascadia Code, then JetBrains Mono, Fira Code, Cascadia Code, SF Mono, Menlo and DejaVu Sans Mono. Terminals additionally fall back to emoji/Nerd fonts for glyphs the mono font lacks. Set `SLATE_FONT=/path/to/font.ttf` to choose a different one.
 
 ## Keys
 
@@ -148,7 +148,9 @@ src/
   symbols.rs    language table, ripgrep index, text search (unit-tested)
   palette.rs    fuzzy palette (nucleo): files, symbols, lines, commands
   panels.rs     file tree, outline, search results
-  terminal.rs   PTY + alacritty_terminal state, grid renderer, key encoding (unit-tested)
+  terminal.rs   terminal pane UI: grid renderer, input, find, vi mode (unit-tested)
+  ghostty.rs    libghostty-vt FFI wrapper: terminal, render snapshot, encoders, search
+  pty.rs        PTY spawn/read/write/resize threads
   review.rs     Changes tree + full-file diff view
   git.rs        merge-base, changed files, viewed marks
   diff.rs       full-context diff parsing + word-level diff
@@ -159,7 +161,7 @@ src/
 - Layout and settings are kept in `~/Library/Application Support/slate` on macOS and in `~/.config/slate` elsewhere.
 - Review "viewed" marks are kept in `.git/git-review/viewed.json`. This is the same file the git-review TUI uses.
 
-**Terminal backend:** The terminal backend is isolated in `terminal.rs`. Only `write`, `resize` and the locked grid are used from outside it, so libghostty-vt could replace alacritty_terminal later without touching the rest of the app.
+**Terminal backend:** libghostty-vt (see `src/ghostty.rs` for the FFI wrapper, `src/pty.rs` for the PTY layer, `spikes/ghostty-vt/` for the original feasibility spike). On macOS `build.rs` downloads the pinned 1.1.0 XCFramework (SHA-256 verified) into `target/ghostty-vt-cache/` on first build. On Linux, build libghostty-vt from source (`zig build -Demit-lib-vt`, see the spike README) and set `GHOSTTY_VT_LIB_DIR` to a directory containing only `libghostty-vt.a`, or install it to `/usr/local/lib`.
 
 ## Credits
 

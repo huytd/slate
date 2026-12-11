@@ -249,7 +249,16 @@ fn mono_candidates() -> Vec<PathBuf> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     for dir in [home.join("Library/Fonts"), PathBuf::from("/Library/Fonts"), home.join(".local/share/fonts"), PathBuf::from("/usr/share/fonts/truetype/jetbrains-mono")] {
-        for name in ["JetBrainsMono-Regular.ttf", "JetBrainsMonoNL-Regular.ttf", "FiraCode-Regular.ttf", "CascadiaCode.ttf"] {
+        for name in [
+            "JetBrainsMonoNerdFont-Regular.ttf",
+            "JetBrainsMonoNerdFontMono-Regular.ttf",
+            "FiraCodeNerdFont-Regular.ttf",
+            "CascadiaCodeNF.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "JetBrainsMonoNL-Regular.ttf",
+            "FiraCode-Regular.ttf",
+            "CascadiaCode.ttf",
+        ] {
             v.push(dir.join(name));
         }
     }
@@ -290,7 +299,7 @@ pub fn setup_fonts(cx: &App) {
     }
     if !registered {
         let all = names(cx);
-        let pick: String = ["JetBrains Mono", "Fira Code", "Cascadia Code", "SF Mono", "Menlo", "DejaVu Sans Mono"]
+        let pick: String = ["JetBrainsMono Nerd Font", "JetBrainsMono NF", "FiraCode Nerd Font", "CaskaydiaCove Nerd Font", "JetBrains Mono", "Fira Code", "Cascadia Code", "SF Mono", "Menlo", "DejaVu Sans Mono"]
             .iter()
             .find(|n| all.contains(**n))
             .map(|s| s.to_string())

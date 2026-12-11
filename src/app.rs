@@ -36,6 +36,12 @@ pub enum Tab {
     Terminal(u32),
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum LastFocus {
+    Editor(PathBuf),
+    Terminal(u32),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Explorer,
@@ -57,11 +63,14 @@ struct Settings {
     /// Dock the navigator on the left instead of the right.
     #[serde(default)]
     nav_left: bool,
+    /// Copy terminal selections to the clipboard on mouse-up.
+    #[serde(default)]
+    copy_on_select: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 13.5, theme: BUILTIN_THEME.into(), minimap: true, nav_left: false }
+        Settings { font_size: 13.5, theme: BUILTIN_THEME.into(), minimap: true, nav_left: false, copy_on_select: false }
     }
 }
 
@@ -92,6 +101,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("View: Show Outline", ""),
     ("Terminal: New Terminal", "⌃⇧`"),
     ("Terminal: Focus Terminal", "⌃`"),
+    ("Terminal: Toggle Copy on Select", ""),
     ("Review: Open Changes", ""),
     ("File: Save", "⌘S"),
     ("File: Save All", "⌥⌘S"),
@@ -430,6 +440,13 @@ pub struct AppView {
     focused_leaf: Option<u64>,
     focus_editor: Option<PathBuf>,
     focus_term: Option<u32>,
+    /// Focused handle when a pending focus request was first seen;
+    /// requests retry while focus is still there (or nowhere/root).
+    focus_editor_baseline: Option<Option<gpui::FocusHandle>>,
+    focus_term_baseline: Option<Option<gpui::FocusHandle>>,
+    /// Last editor/terminal that actually held GPUI focus; restored when
+    /// focus falls back to root/nothing (startup, pane close).
+    last_focused: Option<LastFocus>,
     back: Vec<Loc>,
     fwd: Vec<Loc>,
     recent: Vec<String>,
@@ -553,6 +570,9 @@ impl AppView {
             focused_leaf: None,
             focus_editor: None,
             focus_term: None,
+            focus_editor_baseline: None,
+            focus_term_baseline: None,
+            last_focused: None,
             back: vec![],
             fwd: vec![],
             recent: vec![],
@@ -729,16 +749,14 @@ impl AppView {
         if self.search.sync_query(cx) {
             changed = true;
         }
-        // terminal output wakes its pane via the ticker; also pump here
+        // Terminals repaint themselves: each TermView owns a wakeup task
+        // that drains its backend events and notifies. A shell that exited
+        // (but not a failed spawn, whose error stays on screen) closes its
+        // tab, as before.
         let mut exited_terms = vec![];
         for (&n, entity) in self.terms.iter() {
-            if entity.read(cx).pane.has_pending() {
-                let _ = entity.update(cx, |v, cx| {
-                    v.pane.pump(cx);
-                    cx.notify();
-                });
-            }
-            if entity.read(cx).pane.exited {
+            let p = &entity.read(cx).pane;
+            if p.exited && p.start_error.is_none() {
                 exited_terms.push(n);
             }
         }
@@ -990,13 +1008,20 @@ impl AppView {
     }
 
     fn ensure_term(&mut self, n: u32, cx: &mut Context<Self>) -> Option<Entity<TermView>> {
+        let root = self.root.clone();
+        self.ensure_term_cwd(n, &root, cx)
+    }
+
+    /// Spawn a terminal in `cwd` (OSC 7 pwd of the focused terminal when
+    /// opening a sibling, else the workspace root).
+    fn ensure_term_cwd(&mut self, n: u32, cwd: &Path, cx: &mut Context<Self>) -> Option<Entity<TermView>> {
         if let Some(e) = self.terms.get(&n) {
             return Some(e.clone());
         }
         if self.term_errors.contains_key(&n) {
             return None;
         }
-        match crate::terminal::TermPane::spawn(&self.root.clone()) {
+        match crate::terminal::TermPane::spawn(cwd) {
             Ok(pane) => {
                 let e = cx.new(|cx| TermView::new(pane, cx));
                 self.terms.insert(n, e.clone());
@@ -1127,7 +1152,21 @@ impl AppView {
             self.toggle_panel(cx);
         }
         let n = self.next_term_id();
-        self.ensure_term(n, cx);
+        // Inherit the focused terminal's cwd (OSC 7) when opening a sibling.
+        let cwd = self
+            .focused_leaf
+            .and_then(|l| self.layout.find_leaf(l))
+            .and_then(|l| l.active_tab())
+            .and_then(|t| {
+                if let Tab::Terminal(m) = t {
+                    self.terms.get(&m).and_then(|e| e.read(cx).pane.cwd.clone())
+                } else {
+                    None
+                }
+            })
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.root.clone());
+        self.ensure_term_cwd(n, &cwd, cx);
         let tab = Tab::Terminal(n);
         match self.terminal_leaf() {
             Some(l) => self.add_tab_near(tab, Some(l)),
@@ -1330,6 +1369,15 @@ impl AppView {
             "View: Show Outline" => self.show_view(View::Outline),
             "Terminal: New Terminal" => self.new_terminal(cx),
             "Terminal: Focus Terminal" => self.focus_terminal(cx),
+            "Terminal: Toggle Copy on Select" => {
+                self.settings.copy_on_select = !self.settings.copy_on_select;
+                self.save_settings();
+                self.set_status(if self.settings.copy_on_select {
+                    "Terminal copy-on-select on"
+                } else {
+                    "Terminal copy-on-select off"
+                });
+            }
             "Review: Open Changes" => self.show_review(cx),
             "File: Save" => {
                 if let Some(p) = self.active_doc.clone() {
@@ -1379,6 +1427,7 @@ impl AppView {
             return;
         }
         self.layout.remove_tab(tab);
+        self.hidden_panel.retain(|t| t != tab);
         self.forget_tab(tab);
         cx.notify();
     }
@@ -2030,8 +2079,36 @@ impl AppView {
             }
             Tab::Terminal(n) => {
                 let shell = std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "terminal".into());
-                let label = if *n > 1 { format!("{shell} {n}") } else { shell };
-                (Some((icons::TERMINAL, col, 14.0)), label, col, false, None, false)
+                let (title, exited, bell, busy) = self
+                    .terms
+                    .get(n)
+                    .map(|e| {
+                        let p = &e.read(cx).pane;
+                        (
+                            p.title.clone(),
+                            p.exited,
+                            p.bell_unseen,
+                            p.last_activity.is_some_and(|t| t.elapsed() < Duration::from_millis(1200)),
+                        )
+                    })
+                    .unwrap_or_default();
+                let label = if !title.is_empty() && title != "Terminal" {
+                    ellipsize(&title, 30)
+                } else if *n > 1 {
+                    format!("{shell} {n}")
+                } else {
+                    shell
+                };
+                let suffix = if exited {
+                    Some(("  exited".to_string(), th.red))
+                } else if bell {
+                    Some(("  ●".to_string(), th.accent))
+                } else if busy {
+                    Some(("  ●".to_string(), th.green))
+                } else {
+                    None
+                };
+                (Some((icons::TERMINAL, col, 14.0)), label, col, false, suffix, false)
             }
         }
     }
@@ -2279,11 +2356,12 @@ impl AppView {
             {
                 let t = tab.clone();
                 let th2 = th.clone();
+                let drag_label = label.clone();
                 pill = pill.on_drag(TabDrag(t.clone()), move |drag: &TabDrag, position, _window, cx| {
                     cx.new(|_| TabDragView {
                         label: match &drag.0 {
                             Tab::Editor(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                            Tab::Terminal(n) => format!("terminal {n}"),
+                            Tab::Terminal(_) => drag_label.clone(),
                             Tab::Review => "Review".into(),
                             Tab::Welcome => "Welcome".into(),
                         },
@@ -2297,6 +2375,21 @@ impl AppView {
                 let tip = self.rel(p);
                 let th2 = th.clone();
                 pill = pill.tooltip(move |_, cx| tooltip_any(tip.clone(), th2.clone(), cx));
+            } else if let Tab::Terminal(n) = tab {
+                if let Some(e) = self.terms.get(n) {
+                    let p = &e.read(cx).pane;
+                    let has_title = !p.title.is_empty() && p.title != "Terminal";
+                    let tip = match (&p.cwd, has_title) {
+                        (Some(cwd), true) => format!("{} — {}", p.title, cwd.display()),
+                        (Some(cwd), false) => cwd.display().to_string(),
+                        (None, true) => p.title.clone(),
+                        (None, false) => String::new(),
+                    };
+                    if !tip.is_empty() {
+                        let th2 = th.clone();
+                        pill = pill.tooltip(move |_, cx| tooltip_any(tip.clone(), th2.clone(), cx));
+                    }
+                }
             }
             pills = pills.child(pill);
         }
@@ -2489,7 +2582,7 @@ impl AppView {
                 editor_element(entity, owned, window, cx)
             }
             Tab::Terminal(n) => match self.ensure_term(*n, cx) {
-                Some(entity) => terminal_element(entity, TermCtx { theme: th, font_size: self.settings.font_size }, window, cx),
+                Some(entity) => terminal_element(entity, TermCtx { theme: th, font_size: self.settings.font_size, copy_on_select: self.settings.copy_on_select }, window, cx),
                 None => div()
                     .p(px(12.))
                     .text_size(px(13.))
@@ -3940,19 +4033,30 @@ impl AppView {
     }
 
     fn app_action(&mut self, act: AppAct, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys that belong to the PTY (F12, Ctrl-G, Cmd-F...) must not be
+        // stolen by app actions while a terminal pane holds focus.
+        let term_focused = self.terms.values().any(|e| e.read(cx).focus_handle.is_focused(window));
         match act {
             AppAct::GoToFile => self.open_palette("", cx),
             AppAct::GoToSymbolWs => self.open_palette("#", cx),
             AppAct::GoToSymbolFile => self.open_file_symbols(cx),
-            AppAct::GoToLine => self.open_goto_line(cx),
+            AppAct::GoToLine => {
+                if !term_focused {
+                    self.open_goto_line(cx)
+                }
+            }
             AppAct::GoToDef => {
-                if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
-                    self.goto_definition(&w, cx);
+                if !term_focused {
+                    if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
+                        self.goto_definition(&w, cx);
+                    }
                 }
             }
             AppAct::FindRefs => {
-                if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
-                    self.find_references(&w, cx);
+                if !term_focused {
+                    if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
+                        self.find_references(&w, cx);
+                    }
                 }
             }
             AppAct::FindInFiles => self.focus_search(cx),
@@ -3986,17 +4090,21 @@ impl AppView {
             AppAct::HistoryFwd => self.go_history(false, cx),
             AppAct::Quit => self.request_quit(window, cx),
             AppAct::FindInFile => {
-                if let Some(p) = self.active_doc.clone()
-                    && let Some(e) = self.docs.get(&p).cloned()
-                {
-                    crate::editor::open_find_on(&e, false, cx);
+                if !term_focused {
+                    if let Some(p) = self.active_doc.clone()
+                        && let Some(e) = self.docs.get(&p).cloned()
+                    {
+                        crate::editor::open_find_on(&e, false, cx);
+                    }
                 }
             }
             AppAct::FindReplace => {
-                if let Some(p) = self.active_doc.clone()
-                    && let Some(e) = self.docs.get(&p).cloned()
-                {
-                    crate::editor::open_find_on(&e, true, cx);
+                if !term_focused {
+                    if let Some(p) = self.active_doc.clone()
+                        && let Some(e) = self.docs.get(&p).cloned()
+                    {
+                        crate::editor::open_find_on(&e, true, cx);
+                    }
                 }
             }
             AppAct::CmdPalette => self.palette.show_with(">", cx),
@@ -4084,17 +4192,67 @@ impl Render for AppView {
         }
         let had_pending_focus = self.focus_editor.is_some() || self.focus_term.is_some() || self.palette.focus_pending || self.search.focus_pending;
         // pending focus requests
-        if let Some(p) = self.focus_editor.take()
-            && let Some(e) = self.docs.get(&p).cloned()
-        {
-            let fh = e.read(cx).focus_handle.clone();
-            window.focus(&fh, cx);
+        // Focus requests for just-created entities can be dropped if the
+        // element isn't in the tree yet on the first frame; retry until
+        // the focus sticks. The baseline is whatever was focused when the
+        // request was first seen: retry while focus is still there (or
+        // nowhere/root), but drop the request if the user focused
+        // something else in the meantime.
+        if self.focus_editor.is_some() {
+            if self.focus_editor_baseline.is_none() {
+                self.focus_editor_baseline = Some(window.focused(cx));
+            }
+            let baseline = self.focus_editor_baseline.clone().unwrap();
+            match self.focus_editor.clone().and_then(|p| self.docs.get(&p).cloned()) {
+                Some(e) => {
+                    let fh = e.read(cx).focus_handle.clone();
+                    if fh.is_focused(window) {
+                        self.focus_editor = None;
+                        self.focus_editor_baseline = None;
+                    } else {
+                        let cur = window.focused(cx);
+                        let user_took_over = cur.is_some() && cur != baseline && !self.root_focus.is_focused(window);
+                        if user_took_over {
+                            self.focus_editor = None;
+                            self.focus_editor_baseline = None;
+                        } else {
+                            window.focus(&fh, cx);
+                        }
+                    }
+                }
+                None => {
+                    self.focus_editor = None;
+                    self.focus_editor_baseline = None;
+                }
+            }
         }
-        if let Some(n) = self.focus_term.take()
-            && let Some(e) = self.terms.get(&n).cloned()
-        {
-            let fh = e.read(cx).focus_handle.clone();
-            window.focus(&fh, cx);
+        if self.focus_term.is_some() {
+            if self.focus_term_baseline.is_none() {
+                self.focus_term_baseline = Some(window.focused(cx));
+            }
+            let baseline = self.focus_term_baseline.clone().unwrap();
+            match self.focus_term.and_then(|n| self.terms.get(&n).cloned()) {
+                Some(e) => {
+                    let fh = e.read(cx).focus_handle.clone();
+                    if fh.is_focused(window) {
+                        self.focus_term = None;
+                        self.focus_term_baseline = None;
+                    } else {
+                        let cur = window.focused(cx);
+                        let user_took_over = cur.is_some() && cur != baseline && !self.root_focus.is_focused(window);
+                        if user_took_over {
+                            self.focus_term = None;
+                            self.focus_term_baseline = None;
+                        } else {
+                            window.focus(&fh, cx);
+                        }
+                    }
+                }
+                None => {
+                    self.focus_term = None;
+                    self.focus_term_baseline = None;
+                }
+            }
         }
         if self.palette.focus_pending {
             self.palette.focus_pending = false;
@@ -4106,13 +4264,49 @@ impl Render for AppView {
             let fh = self.search.input.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
         }
+        // Remember the last editor/terminal that actually held focus.
+        if let Some(cur) = window.focused(cx) {
+            if let Some((p, _)) = self.docs.iter().find(|(_, e)| e.read(cx).focus_handle == cur) {
+                let p = p.clone();
+                if self.last_focused != Some(LastFocus::Editor(p.clone())) {
+                    self.last_focused = Some(LastFocus::Editor(p));
+                }
+            } else if let Some((n, _)) = self.terms.iter().find(|(_, e)| e.read(cx).focus_handle == cur) {
+                let n = *n;
+                if self.last_focused != Some(LastFocus::Terminal(n)) {
+                    self.last_focused = Some(LastFocus::Terminal(n));
+                }
+            }
+        }
         // Focus fallback: GPUI blurs focus to *nothing* when clicking non-focusable UI
         // (tree rows, buttons, tab pills...), which leaves the key context stack empty
         // and makes global shortcuts (Cmd+P etc.) stop resolving. Whenever nothing we
-        // know about is focused, focus the root so app-level actions always dispatch.
-        if !had_pending_focus && window.focused(cx).is_none() {
-            let fh = self.root_focus.clone();
-            window.focus(&fh, cx);
+        // know about is focused, restore the last interacted editor/terminal
+        // (default: the active editor), falling back to the root so app-level
+        // actions always dispatch.
+        if !had_pending_focus && (window.focused(cx).is_none() || self.root_focus.is_focused(window)) {
+            let mut requested = false;
+            match &self.last_focused {
+                Some(LastFocus::Editor(p)) if self.docs.contains_key(p) => {
+                    self.focus_editor = Some(p.clone());
+                    requested = true;
+                }
+                Some(LastFocus::Terminal(n)) if self.terms.contains_key(n) => {
+                    self.focus_term = Some(*n);
+                    requested = true;
+                }
+                _ => {}
+            }
+            if !requested {
+                if let Some(p) = self.active_doc.clone().filter(|p| self.docs.contains_key(p)) {
+                    self.focus_editor = Some(p);
+                    requested = true;
+                }
+            }
+            if !requested {
+                let fh = self.root_focus.clone();
+                window.focus(&fh, cx);
+            }
         }
         // active doc / focused leaf from actual focus (visible editors only)
         {
@@ -4442,7 +4636,13 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("{p}-z"), InputUndo, inp);
     bind!(format!("{p}-shift-z"), InputRedo, inp);
     // ── terminal context ──
-    bind!(format!("{p}-v"), crate::terminal::TermPaste, Some("SlateTerminal"));
+    // macOS: Cmd+V paste. Elsewhere Ctrl+Shift+V (plain Ctrl+V stays 0x16
+    // for TUIs that use it, e.g. visual-block mode).
+    if MAC {
+        bind!(format!("{p}-v"), crate::terminal::TermPaste, Some("SlateTerminal"));
+    } else {
+        bind!("ctrl-shift-v".to_string(), crate::terminal::TermPaste, Some("SlateTerminal"));
+    }
     // ── app (root) context ──
     bind!(format!("{p}-p"), AppGoToFile, None);
     bind!(format!("{p}-t"), AppGoToSymbolWs, None);
