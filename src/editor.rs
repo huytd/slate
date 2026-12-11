@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Path, PathBuilder, Pixels, Point,
+    ContentMask, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Path, PathBuilder, Pixels, Point,
     ScrollEvent, SharedString, ShapedLine, Style, Subscription, TextRun, UTF16Selection, Window,
     actions, div, fill, font, point, prelude::*, px, quad, relative, size,
 };
@@ -1407,12 +1407,23 @@ impl Element for EditorElement {
             window.paint_path(p.clone(), *c);
         }
         let line_h = px(self.ctx.font_size * 1.5);
-        for (origin, line) in &prepaint.lines {
-            let _ = line.paint(*origin, line_h, gpui::TextAlign::Left, None, window, cx);
-        }
-        for q in &prepaint.over_quads {
-            window.paint_quad(q.clone());
-        }
+        // Clip glyph painting so long lines cannot bleed over the minimap.
+        let clip_right = self
+            .view
+            .read(cx)
+            .rects
+            .minimap
+            .map(|mm| mm.left())
+            .unwrap_or(bounds.right());
+        let clip = Bounds::from_corners(point(bounds.left(), bounds.top()), point(clip_right, bounds.bottom()));
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            for (origin, line) in &prepaint.lines {
+                let _ = line.paint(*origin, line_h, gpui::TextAlign::Left, None, window, cx);
+            }
+            for q in &prepaint.over_quads {
+                window.paint_quad(q.clone());
+            }
+        });
     }
 }
 
