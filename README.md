@@ -2,6 +2,8 @@
 
 A small, fast native code editor written in Rust on [GPUI](https://crates.io/crates/gpui/0.3.0).
 
+<img width="1563" height="1010" alt="image" src="https://github.com/user-attachments/assets/52b0ab08-9eac-4fe8-b4e3-5ff9c60662ef" />
+
 ## Features
 
 - **Go to any symbol, no LSP.** A single ripgrep pass indexes the workspace; per-language regex tables extract names and kinds. Saved and edited buffers rescan in-process, so results are always current.
