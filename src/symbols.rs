@@ -710,4 +710,27 @@ mod tests {
         assert!(find_definitions(&dir, "missing", None).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn global_search_fallback_finds_what_definitions_miss() {
+        if Command::new(rg_path()).arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("slate-global-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // `build` only in usage / substring form, plus a file whose extension
+        // has no definition patterns: definition lookup finds nothing, but a
+        // default ⌘⇧F search (fixed-string, smart-case, substring) hits both.
+        // The Cmd+click fallback runs exactly this search.
+        std::fs::write(dir.join("a.rs"), "fn use_it() { build(); rebuild(); }\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "build\n").unwrap();
+        assert!(find_definitions(&dir, "build", None).unwrap().is_empty());
+        let (hits, truncated) = search(&dir, "build", &SearchOpts { regex: false, case: false, word: false }, 5000).unwrap();
+        assert!(!truncated);
+        let paths: Vec<&str> = hits.iter().map(|h| &*h.path).collect();
+        assert!(paths.contains(&"a.rs"), "global search missed a.rs: {paths:?}");
+        assert!(paths.contains(&"notes.txt"), "global search missed notes.txt: {paths:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

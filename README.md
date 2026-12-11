@@ -92,7 +92,7 @@ On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt.
 | ⌘T | Go to symbol in the workspace. |
 | ⌘R / ⌘⇧O | Go to symbol in the current file. |
 | ⌃G | Go to line. |
-| F12 / ⌘-click | Go to definition. One match jumps straight there; several open a picker. |
+| F12 / ⌘-click | Go to definition. One match jumps straight there; several open a picker. No recognized definition falls back to global-search results in the Search navigator. |
 | ⇧F12 | Find references (whole-word ripgrep search). |
 | ⌃- / ⌃⇧- (macOS), Alt+← / Alt+→ (others) | Navigate back / forward. Mouse back and forward buttons also work. |
 | ⌘⇧F | Find in files. |
@@ -128,7 +128,7 @@ On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt.
    - `impl Foo` blocks only count when nothing else matches.
    - Indented locals only count in the current file; top-level variables (`export const config = …`, `MAX = 10`) are kept as cross-file definitions.
    - One match jumps straight there; several open a picker.
-5. If the index has no definition — it is still building, or its patterns missed one — the name is looked up on demand: `rg` finds every line mentioning it and the same per-language patterns extract real definitions from those lines. A jump that still finds nothing just reports "No definition found" in the status bar; it never switches the navigator to Search. References remain available explicitly via ⇧F12.
+5. If the index has no definition — it is still building, or its patterns missed one — the name is looked up on demand: `rg` finds every line mentioning it and the same per-language patterns extract real definitions from those lines. If that still finds nothing, the jump falls back to global search: the Search navigator shows exactly what ⌘⇧F returns for the word (fixed-string, smart-case substring), so any occurrence global search can see is clickable there too. References remain available explicitly via ⇧F12 (whole-word).
 
 **Supported languages:** Rust, Python, JS/TS (including JSX/TSX, Vue and Svelte), Go, C/C++/ObjC/CUDA, Java, Kotlin, Scala, C#, Swift, Dart, Ruby, PHP, Lua, Zig, Elixir, shell, Haskell, OCaml, Lisp dialects, Markdown headings, TOML tables, CSS variables, SQL, protobuf, Terraform, Nix, Julia and R. To add a language, add a row to `langs()` in `src/symbols.rs`.
 

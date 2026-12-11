@@ -427,6 +427,19 @@ impl Search {
         self.start();
     }
 
+    /// Run `query` exactly as ⌘⇧F global search would by default — fixed-string,
+    /// smart-case substring, all toggles off — regardless of the toggles left
+    /// over from a previous search. This is the go-to-definition fallback, so
+    /// its results match a global search for the same word by construction.
+    pub fn run_global(&mut self, query: &str, cx: &mut Context<AppView>) {
+        self.regex = false;
+        self.case = false;
+        // Keep the input in sync: `sync_query` overwrites `query_owned` from
+        // the input on the next pump, which would clobber a programmatic run.
+        self.set_query(query, cx);
+        self.run(query, false);
+    }
+
     fn start(&mut self) {
         self.last_sent = self.key();
         let q = self.query_owned.clone();

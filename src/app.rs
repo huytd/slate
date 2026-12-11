@@ -976,7 +976,7 @@ impl AppView {
             }
             EditorEvent::FindRefs(w) => {
                 let w = w.clone();
-                a.find_references(&w);
+                a.find_references(&w, cx);
                 cx.notify();
             }
             EditorEvent::Changed => {
@@ -1054,9 +1054,10 @@ impl AppView {
     }
 
     /// Jump to the only candidate, offer a picker for several, or — when the
-    /// index comes up empty — look the name up on demand before giving up.
-    /// A failed jump never hijacks the navigator; references are still
-    /// available explicitly via Find References.
+    /// index comes up empty — look the name up on demand. Only when both
+    /// definition stages miss does the jump fall back to global search
+    /// (`fallback_global_search`), so Cmd+click never dead-ends on a
+    /// definition form the pattern table doesn't recognize.
     fn resolve_definitions(
         &mut self,
         word: &str,
@@ -1077,7 +1078,8 @@ impl AppView {
                 });
                 self.def_rx = Some((word.to_string(), from_rel, rx));
             }
-            0 => self.set_status(format!("No definition found for ‘{word}’")),
+            0 if word.is_empty() => self.set_status(format!("No definition found for ‘{word}’")),
+            0 => self.fallback_global_search(word, cx),
             1 => {
                 let s = &defs[0];
                 let p = self.root.join(&*s.path);
@@ -1088,7 +1090,21 @@ impl AppView {
         cx.notify();
     }
 
-    fn find_references(&mut self, word: &str) {
+    /// Last resort for a jump: no recognized definition anywhere, so show
+    /// exactly what ⌘⇧F global search returns for this word (same
+    /// `symbols::search`, same default options) and let the user pick the
+    /// occurrence they meant. ⇧F12 remains the explicit whole-word variant.
+    fn fallback_global_search(&mut self, word: &str, cx: &mut Context<Self>) {
+        self.set_status(format!("No definition found for ‘{word}’ — showing global search results"));
+        self.search.run_global(word, cx);
+        self.show_view(View::Search);
+        self.search.focus_pending = true;
+    }
+
+    fn find_references(&mut self, word: &str, cx: &mut Context<Self>) {
+        // Sync the input too: `sync_query` overwrites the query from the
+        // input on the next pump, which would clobber a programmatic run.
+        self.search.set_query(word, cx);
         self.search.run(word, true);
         self.show_view(View::Search);
         self.search.focus_pending = true;
@@ -1294,7 +1310,7 @@ impl AppView {
                     if name == "Go to Definition" {
                         self.goto_definition(&w, cx);
                     } else {
-                        self.find_references(&w);
+                        self.find_references(&w, cx);
                     }
                 }
             }
@@ -3936,7 +3952,7 @@ impl AppView {
             }
             AppAct::FindRefs => {
                 if let Some(w) = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).and_then(|e| e.read(cx).doc.word_string_at(e.read(cx).doc.cursor)) {
-                    self.find_references(&w);
+                    self.find_references(&w, cx);
                 }
             }
             AppAct::FindInFiles => self.focus_search(cx),
