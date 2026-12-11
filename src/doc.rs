@@ -1,6 +1,7 @@
 //! A text document: rope buffer, cursor/selection, grouped undo/redo and editing commands.
 //! No UI here, so it is unit-testable.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -38,6 +39,11 @@ pub struct Doc {
     /// Bumped on every change.
     pub version: u64,
     pub saved_version: u64,
+    /// Contents as of open/last save, to detect edits that revert to the original.
+    saved_text: String,
+    /// Cached `dirty()` result, cleared on every edit. Computed lazily so the
+    /// O(n) comparison only runs once per editing cycle.
+    dirty_cache: Cell<Option<bool>>,
     pub disk_mtime: Option<SystemTime>,
     pub crlf: bool,
     /// Cursor as a char index; `anchor` is the other end of the selection.
@@ -99,6 +105,8 @@ impl Doc {
             rope: Rope::new(),
             version: 0,
             saved_version: 0,
+            saved_text: String::new(),
+            dirty_cache: Cell::new(None),
             disk_mtime: None,
             crlf: false,
             cursor: 0,
@@ -142,6 +150,7 @@ impl Doc {
                             d.crlf = text.contains("\r\n");
                             let text = if d.crlf { text.replace("\r\n", "\n") } else { text.into_owned() };
                             d.rope = Rope::from_str(&text);
+                            d.saved_text = text;
                         }
                     }
                     Err(e) => d.message = Some(format!("Couldn't read: {e}")),
@@ -153,7 +162,15 @@ impl Doc {
     }
 
     pub fn dirty(&self) -> bool {
-        self.version != self.saved_version
+        if self.version == self.saved_version {
+            return false;
+        }
+        if let Some(c) = self.dirty_cache.get() {
+            return c;
+        }
+        let c = self.rope.to_string() != self.saved_text;
+        self.dirty_cache.set(Some(c));
+        c
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -161,7 +178,8 @@ impl Doc {
             return Err("read-only".into());
         }
         self.close_group();
-        let mut text = self.rope.to_string();
+        let buffer = self.rope.to_string();
+        let mut text = buffer.clone();
         if self.crlf {
             text = text.replace('\n', "\r\n");
         }
@@ -183,6 +201,8 @@ impl Doc {
             e.to_string()
         })?;
         self.saved_version = self.version;
+        self.saved_text = buffer;
+        self.dirty_cache.set(None);
         self.disk_mtime = fs::metadata(&self.path).ok().and_then(|m| m.modified().ok());
         Ok(())
     }
@@ -209,6 +229,8 @@ impl Doc {
         self.replace(0, len, &new, EditKind::Other);
         self.close_group();
         self.saved_version = self.version;
+        self.saved_text = new;
+        self.dirty_cache.set(None);
         self.disk_mtime = mtime;
         let line = cur_line.min(self.rope.len_lines().saturating_sub(1));
         self.cursor = self.rope.line_to_char(line);
@@ -249,6 +271,7 @@ impl Doc {
 
     fn touched(&mut self, line: usize) {
         self.version += 1;
+        self.dirty_cache.set(None);
         self.hl.invalidate_from(line);
         self.dirty_from = Some(self.dirty_from.map_or(line, |l| l.min(line)));
     }
@@ -897,6 +920,7 @@ mod tests {
     fn doc(s: &str) -> Doc {
         let mut d = Doc::empty("x.rs".into(), "x.rs".into());
         d.rope = Rope::from_str(s);
+        d.saved_text = s.to_string();
         d
     }
 
@@ -962,6 +986,21 @@ mod tests {
         assert_eq!(d.word_left(11), 4);
         assert_eq!(d.word_string_at(6).as_deref(), Some("foo_bar"));
         assert_eq!(find_all(&d.rope, "BA", false, 10), vec![(8, 10), (14, 16)]);
+    }
+
+    #[test]
+    fn reverting_edits_is_not_dirty() {
+        let mut d = doc("hello");
+        assert!(!d.dirty());
+        for c in " world".chars() {
+            d.type_char(c);
+        }
+        assert!(d.dirty());
+        for _ in 0..6 {
+            d.backspace(false);
+        }
+        assert_eq!(d.rope.to_string(), "hello");
+        assert!(!d.dirty());
     }
 
     #[test]
