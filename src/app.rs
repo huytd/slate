@@ -102,6 +102,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("View: Zoom Out (editor font)", "⌘-"),
     ("View: Reset Zoom", "⌘0"),
     ("View: Reset Layout", ""),
+    ("File: New Window", "⌘⇧N"),
     ("File: Open Folder…", "⌘O"),
     ("Shell Command: Install 'slate' Command in PATH", ""),
     ("Preferences: Next Color Theme", ""),
@@ -291,16 +292,10 @@ impl Node {
     }
 }
 
+/// A fresh window's layout: just the welcome/editor pane. The terminal panel
+/// starts hidden (⌘J brings it back); no shell is spawned until then.
 fn default_layout() -> Node {
-    Node {
-        id: 1,
-        kind: NodeKind::Split {
-            dir: Dir::Col,
-            ratio: 0.7,
-            a: Box::new(Node::leaf(2, vec![Tab::Welcome])),
-            b: Box::new(Node::leaf(3, vec![Tab::Terminal(1)])),
-        },
-    }
+    Node::leaf(1, vec![Tab::Welcome])
 }
 
 /// Tab row height: GAP above and below the pills, matching the 6px frame
@@ -357,6 +352,7 @@ gpui::actions!(
         AppSaveAll,
         AppCloseTab,
         AppOpenFolder,
+        AppNewWindow,
         AppNewTerminal,
         AppFocusTerminal,
         AppHistoryBack,
@@ -504,6 +500,15 @@ impl AppView {
             Tab::Editor(p) => p.is_file(),
             _ => true,
         });
+        // The terminal panel is off by default: move any terminals saved in the
+        // layout into the hidden panel (⌘J brings them back; no shell spawns
+        // until then). Editors and splits are left as they were.
+        let mut all = vec![];
+        layout.collect_tabs(&mut all);
+        let hidden_panel: Vec<Tab> = all.iter().filter(|(_, t)| matches!(t, Tab::Terminal(_))).map(|(_, t)| t.clone()).collect();
+        for t in &hidden_panel {
+            layout.remove_tab(t);
+        }
         let mut all = vec![];
         layout.collect_tabs(&mut all);
         if all.is_empty() {
@@ -566,7 +571,7 @@ impl AppView {
             frame_hue,
             dragging_nav: false,
             view: View::Explorer,
-            hidden_panel: vec![],
+            hidden_panel,
             menu: None,
             dragging_split: None,
             dragging_tab: None,
@@ -1331,6 +1336,7 @@ impl AppView {
             "View: Zoom Out (editor font)" => self.set_font(self.settings.font_size - 1.0, cx),
             "View: Reset Zoom" => self.set_font(13.5, cx),
             "View: Reset Layout" => self.reset_layout(cx),
+            "File: New Window" => self.new_window(cx),
             "File: Open Folder…" => self.prompt_open_folder(cx),
             "Shell Command: Install 'slate' Command in PATH" => match crate::platform::install_cli() {
                 Ok(p) => self.set_status(format!("Installed {} — run `slate .` in any folder", p.display())),
@@ -1363,24 +1369,13 @@ impl AppView {
 
     fn reset_layout(&mut self, cx: &mut Context<Self>) {
         let editors: Vec<Tab> = self.all_tabs().into_iter().filter(|(_, t)| matches!(t, Tab::Editor(_) | Tab::Review)).map(|(_, t)| t).collect();
+        // Consistent with the default layout: the terminal panel starts hidden
+        // (existing shells are kept and come back with ⌘J; none are created).
         let mut terms: Vec<Tab> = self.all_tabs().into_iter().filter(|(_, t)| matches!(t, Tab::Terminal(_))).map(|(_, t)| t).collect();
-        terms.append(&mut self.hidden_panel);
-        self.hidden_panel.clear();
-        if terms.is_empty() {
-            terms.push(Tab::Terminal(self.next_term_id()));
-        }
+        terms.extend(self.hidden_panel.iter().cloned());
+        self.hidden_panel = terms;
         let a_id = self.alloc_id();
-        let b_id = self.alloc_id();
-        let root_id = self.alloc_id();
-        self.layout = Node {
-            id: root_id,
-            kind: NodeKind::Split {
-                dir: Dir::Col,
-                ratio: 0.7,
-                a: Box::new(Node::leaf(a_id, if editors.is_empty() { vec![Tab::Welcome] } else { editors })),
-                b: Box::new(Node::leaf(b_id, terms)),
-            },
-        };
+        self.layout = Node::leaf(a_id, if editors.is_empty() { vec![Tab::Welcome] } else { editors });
         if let Some(p) = self.active_doc.clone() {
             self.focus_tab(&Tab::Editor(p));
         }
@@ -1399,14 +1394,38 @@ impl AppView {
         .detach();
     }
 
+    fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Open File".into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                for p in paths {
+                    let _ = this.update(cx, |a, cx| a.open_in_new_window(&p, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// File: New Window (⌘⇧N): a fresh empty window; the user picks a file or folder there.
+    fn new_window(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = crate::platform::open_new_window() {
+            self.set_status(format!("Couldn't open a new window: {e}"));
+        }
+        cx.notify();
+    }
+
     fn open_folder_path(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        match crate::platform::open_window(dir) {
+        self.open_in_new_window(dir, cx);
+    }
+
+    fn open_in_new_window(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match crate::platform::open_window(path) {
             Ok(()) if self.no_folder => {
                 self.allow_quit = true;
                 close_self_window(cx);
             }
             Ok(()) => {}
-            Err(e) => self.set_status(format!("Couldn't open {}: {e}", dir.display())),
+            Err(e) => self.set_status(format!("Couldn't open {}: {e}", path.display())),
         }
         cx.notify();
     }
@@ -3120,6 +3139,31 @@ impl AppView {
                                 let _ = e.update(cx, |a, cx| a.prompt_open_folder(cx));
                             }),
                     );
+                    let e = entity.clone();
+                    col = col
+                        .child(div().h(px(8.)).flex_none())
+                        .child(
+                            div()
+                                .id("welcome-open-file")
+                                .mx(px(14.))
+                                .h(px(30.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .bg(th.side)
+                                .border_1()
+                                .border_color(th.border)
+                                .text_size(px(13.))
+                                .text_color(th.text_ui)
+                                .cursor_pointer()
+                                .hover(|this| this.bg(th.hover))
+                                .child("Open File…")
+                                .on_click(move |_, _, cx| {
+                                    let _ = e.update(cx, |a, cx| a.prompt_open_file(cx));
+                                }),
+                        );
                 } else {
                     let status = self.review.statuses();
                     let active = self.active_doc.clone();
@@ -3277,50 +3321,143 @@ impl AppView {
 
     // ── welcome ───────────────────────────────────────────────────────────────────
 
-    fn welcome_element(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn welcome_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme.clone();
         let entity = cx.entity();
         let no_folder = self.no_folder;
-        let w = 520.0f32;
-        let mut col = div().flex().flex_col().w(px(w));
+        let mut col = div().flex().flex_col().w_full().max_w(px(560.));
+        // Brand eyebrow: a small accent tile + wordmark, kept quiet so the
+        // heading below carries the page.
         col = col.child(
             div()
                 .flex()
-                .items_end()
+                .items_center()
                 .gap(px(8.))
-                .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).child("slate"))
-                .child(div().pb(px(4.)).text_size(px(13.)).text_color(th.faint).child("jump to any symbol · review every change")),
+                .child(
+                    div()
+                        .w(px(26.))
+                        .h(px(26.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(th.accent)
+                        .child(icon_el(icons::SPARKLE, 14.0, th.badge_fg)),
+                )
+                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).child("slate")),
         );
-        col = col.child(div().h(px(18.)).flex_none());
-        let (icon, text, keys) = if no_folder {
-            (icons::FOLDER, "Open a folder…".to_string(), "⌘O")
+        col = col.child(div().h(px(28.)).flex_none());
+        let (heading, sub) = if no_folder {
+            (
+                "Start by opening a project".to_string(),
+                "Open a folder to load its workspace, or open a single file — its folder (or git repository) becomes the workspace.".to_string(),
+            )
         } else {
-            (icons::SEARCH, "Go to a file, symbol or command…".to_string(), "⌘P")
+            (self.root_name(), "Jump to any symbol, review every change — or pick up where you left off.".to_string())
         };
-        {
+        col = col.child(div().text_size(px(25.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.text).child(heading));
+        col = col.child(div().mt(px(8.)).text_size(px(13.5)).text_color(th.dim).child(sub));
+        col = col.child(div().h(px(24.)).flex_none());
+        // Primary actions. An empty (no-folder) window offers two cards —
+        // Open Folder as the filled primary action, Open File as secondary.
+        // A workspace welcome offers the ⌘P palette field instead.
+        // (id, icon, label, sublabel, keys, kind) — kind: 1 open folder, 2 open file.
+        if no_folder {
+            let cards: [(&'static str, char, &str, &str, &str, u8); 2] = [
+                ("welcome-field", icons::FOLDER, "Open Folder…", "Open a whole workspace", "⌘O", 1),
+                ("welcome-open-file", icons::FILE, "Open File…", "Its folder becomes the workspace", "", 2),
+            ];
+            let mut row = div().flex().gap(px(12.)).w_full();
+            for (id, icon, label, sublabel, keys, kind) in cards {
+                let primary = kind == 1;
+                let e = entity.clone();
+                let hover = if primary { mul_alpha(th.accent, 0.9) } else { th.line_hl };
+                let mut card = div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(76.))
+                    .flex()
+                    .items_center()
+                    .px(px(16.))
+                    .gap(px(12.))
+                    .rounded(px(12.))
+                    .bg(if primary { th.accent } else { th.input })
+                    .border_1()
+                    .border_color(if primary { th.accent } else { th.border_strong })
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .h(px(38.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(9.))
+                            .bg(if primary { mul_alpha(th.badge_fg, 0.18) } else { mul_alpha(th.accent, 0.14) })
+                            .child(icon_el(icon, 18.0, if primary { th.badge_fg } else { th.accent })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(div().text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(if primary { th.badge_fg } else { th.text }).child(label))
+                            .child(div().text_size(px(12.)).text_color(if primary { mul_alpha(th.badge_fg, 0.75) } else { th.dim }).child(sublabel)),
+                    )
+                    .child(div().flex_1());
+                if !keys.is_empty() {
+                    card = card.child(
+                        div()
+                            .px(px(6.))
+                            .h(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if primary { mul_alpha(th.badge_fg, 0.35) } else { th.border })
+                            .text_size(px(11.5))
+                            .text_color(if primary { th.badge_fg } else { th.dim })
+                            .child(key_label(keys)),
+                    );
+                }
+                row = row.child(card.on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| match kind {
+                        1 => a.prompt_open_folder(cx),
+                        _ => a.prompt_open_file(cx),
+                    });
+                }));
+            }
+            col = col.child(row);
+        } else {
             let e = entity.clone();
             col = col.child(
                 div()
                     .id("welcome-field")
-                    .h(px(46.))
+                    .h(px(52.))
                     .w_full()
                     .flex()
                     .items_center()
-                    .px(px(12.))
+                    .px(px(14.))
                     .gap(px(10.))
-                    .rounded(px(10.))
-                    .bg(th.side)
+                    .rounded(px(12.))
+                    .bg(th.input)
                     .border_1()
-                    .border_color(th.border)
+                    .border_color(th.border_strong)
                     .cursor_pointer()
                     .hover(|this| this.bg(th.line_hl))
-                    .child(icon_el(icon, 17.0, th.accent))
-                    .child(div().text_size(px(14.5)).text_color(th.dim).child(text))
+                    .child(icon_el(icons::SEARCH, 17.0, th.accent))
+                    .child(div().text_size(px(14.5)).text_color(th.dim).child("Go to a file, symbol or command…"))
                     .child(div().flex_1())
                     .child(
                         div()
                             .px(px(6.))
                             .h(px(20.))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .rounded(px(5.))
@@ -3329,20 +3466,14 @@ impl AppView {
                             .border_color(th.border)
                             .text_size(px(11.5))
                             .text_color(th.dim)
-                            .child(key_label(keys)),
+                            .child(key_label("⌘P")),
                     )
                     .on_click(move |_, _, cx| {
-                        let _ = e.update(cx, |a, cx| {
-                            if a.no_folder {
-                                a.prompt_open_folder(cx);
-                            } else {
-                                a.open_palette("", cx);
-                            }
-                        });
+                        let _ = e.update(cx, |a, cx| a.open_palette("", cx));
                     }),
             );
         }
-        col = col.child(div().h(px(10.)).flex_none());
+        col = col.child(div().h(px(14.)).flex_none());
         let chips: &[(&str, &str, &str)] = if no_folder {
             &[("⌃`", "Terminal", "Terminal: New Terminal"), ("⌘⇧P", "Commands", "Commands")]
         } else {
@@ -3360,18 +3491,33 @@ impl AppView {
             chip_row = chip_row.child(
                 div()
                     .id(("welcome-chip", i))
-                    .h(px(28.))
+                    .h(px(30.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(12.))
-                    .rounded(px(14.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .bg(th.side)
                     .border_1()
-                    .border_color(th.border)
+                    .border_color(th.panel_border)
                     .cursor_pointer()
-                    .hover(|this| this.bg(th.hover))
+                    .hover(|this| this.bg(th.line_hl))
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .h(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(th.bg)
+                            .border_1()
+                            .border_color(th.border)
+                            .text_size(px(11.))
+                            .text_color(th.dim)
+                            .child(key_label(keys)),
+                    )
                     .child(div().text_size(px(12.5)).text_color(th.text_ui).child(label.to_string()))
-                    .child(div().text_size(px(11.5)).text_color(th.dim).child(key_label(keys)))
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| {
                             if cmd == "Commands" {
@@ -3392,18 +3538,18 @@ impl AppView {
             let detail = detail.to_string();
             div()
                 .id(("welcome-row", idx))
-                .h(px(28.))
+                .h(px(36.))
                 .w_full()
                 .flex()
                 .items_center()
-                .px(px(8.))
-                .gap(px(8.))
-                .rounded(px(6.))
+                .px(px(10.))
+                .gap(px(10.))
+                .rounded(px(8.))
                 .cursor_pointer()
                 .hover(|this| this.bg(th.hover))
                 .child(icon_el(glyph_icon, glyph_size, glyph_col))
-                .child(div().text_size(px(13.5)).text_color(th.text_ui).flex_none().child(name))
-                .child(div().text_size(px(12.)).text_color(th.faint).truncate().child(detail))
+                .child(div().text_size(px(13.5)).text_color(th.text).flex_none().child(name))
+                .child(div().ml_auto().text_size(px(12.)).text_color(th.faint).truncate().child(detail))
                 .on_click(move |_, _, cx| {
                     let _ = e.update(cx, |a, cx| match act.clone() {
                         WelcomeListAct::Open(rel) => {
@@ -3416,9 +3562,20 @@ impl AppView {
                 .into_any_element()
         };
 
+        // (label, hairline) section header used by the recent lists below.
+        let section_head = |label: &'static str, th: &Theme| {
+            div()
+                .mt(px(30.))
+                .mb(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.faint).child(label))
+                .child(div().flex_1().h(px(1.)).bg(th.border))
+                .into_any_element()
+        };
         if !no_folder && !self.recent.is_empty() {
-            col = col
-                .child(div().mt(px(26.)).mb(px(4.)).text_size(px(11.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.faint).child("RECENT FILES"));
+            col = col.child(section_head("RECENT FILES", &th));
             for (i, r) in self.recent.iter().take(7).enumerate() {
                 let (dir, name) = r.rsplit_once('/').unwrap_or(("", r));
                 let (g, gc) = icons::file_icon(name);
@@ -3427,23 +3584,16 @@ impl AppView {
         }
         let folders: Vec<PathBuf> = crate::platform::recent_workspaces().into_iter().filter(|p| *p != self.root).take(6).collect();
         if !folders.is_empty() {
-            col = col.child(
-                div()
-                    .mt(px(26.))
-                    .mb(px(4.))
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(th.faint)
-                    .child(if no_folder { "RECENT FOLDERS" } else { "OTHER FOLDERS" }),
-            );
+            col = col.child(section_head(if no_folder { "RECENT FOLDERS" } else { "OTHER FOLDERS" }, &th));
             for (i, f) in folders.iter().enumerate() {
                 let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.display().to_string());
                 let parent = f.parent().map(tilde).unwrap_or_default();
                 col = col.child(list_row(self, icons::FOLDER, th.dim, 15.0, &name, &parent, WelcomeListAct::Folder(f.clone()), &entity, &th, 100 + i));
             }
         }
-        col = col.child(div().mt(px(26.)).text_size(px(12.)).text_color(th.fainter).child("Drag a tab onto any edge to split it."));
-
+        // Balanced top breathing room that shrinks on short panes instead of
+        // clipping the recent lists.
+        let top_pad = ((f32::from(window.bounds().size.height) - 160.0) * 0.24).clamp(32.0, 128.0);
         div()
             .flex_grow(1.)
             .flex_shrink(1.)
@@ -3452,7 +3602,8 @@ impl AppView {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(80.))
+            .px(px(24.))
+            .pt(px(top_pad))
             .overflow_hidden()
             .child(col)
             .into_any_element()
@@ -3812,6 +3963,7 @@ impl AppView {
                 }
             }
             AppAct::OpenFolder => self.prompt_open_folder(cx),
+            AppAct::NewWindow => self.new_window(cx),
             AppAct::NewTerminal => self.new_terminal(cx),
             AppAct::FocusTerminal => self.focus_terminal(cx),
             AppAct::HistoryBack => self.go_history(true, cx),
@@ -3884,6 +4036,7 @@ enum AppAct {
     SaveAll,
     CloseTab,
     OpenFolder,
+    NewWindow,
     NewTerminal,
     FocusTerminal,
     HistoryBack,
@@ -4046,6 +4199,7 @@ impl Render for AppView {
         app_on!(AppSaveAll, AppAct::SaveAll);
         app_on!(AppCloseTab, AppAct::CloseTab);
         app_on!(AppOpenFolder, AppAct::OpenFolder);
+        app_on!(AppNewWindow, AppAct::NewWindow);
         app_on!(AppNewTerminal, AppAct::NewTerminal);
         app_on!(AppFocusTerminal, AppAct::FocusTerminal);
         app_on!(AppHistoryBack, AppAct::HistoryBack);
@@ -4125,8 +4279,14 @@ impl Render for AppView {
             root_el = root_el.child(t);
         }
 
-        // empty layout (all closed): big slate wordmark + drag region
+        // empty layout (all closed): quiet wordmark + shortcut hints + drag region
         if self.all_tabs().is_empty() {
+            let hints = format!(
+                "{} find a file  ·  {} commands  ·  {} new window",
+                key_label("⌘P"),
+                key_label("⌘⇧P"),
+                key_label("⌘⇧N")
+            );
             root_el = root_el.child(
                 div()
                     .absolute()
@@ -4141,7 +4301,15 @@ impl Render for AppView {
                             window.start_window_move();
                         }
                     })
-                    .child(div().text_size(px(64.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.border).child("slate")),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().text_size(px(40.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(th.faint).child("slate"))
+                            .child(div().text_size(px(12.5)).text_color(th.fainter).child(hints)),
+                    ),
             );
         }
 
@@ -4280,6 +4448,7 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("alt-{p}-s"), AppSaveAll, None);
     bind!(format!("{p}-w"), AppCloseTab, None);
     bind!(format!("{p}-o"), AppOpenFolder, None);
+    bind!(format!("{p}-shift-n"), AppNewWindow, None);
     bind!("ctrl-shift-`".to_string(), AppNewTerminal, None);
     bind!("ctrl-`".to_string(), AppFocusTerminal, None);
     bind!(format!("{p}-f"), AppFindInFile, None);

@@ -29,7 +29,7 @@ The exposed background around the cards — title band, side gutters and bottom 
 - **Navigator (left or right):** an icon rail down its outer edge switches between **Files** (tree with git colours), **Changes** (the branch diff as a collapsible tree; see below; badge shows the change count), **Outline** (symbols in the current file, with the one around the cursor named in the header) and **Search** (find in files). The rail's bottom holds the terminal-panel toggle, a left/right dock toggle and the settings menu; clicking the active view's icon again hides the navigator. The panel footer is a slim status row: branch, change count and cursor position (hover for language, line endings and indentation; click for Go to Line). ⌘B hides it, and a "‹ Files" pill in the title row brings it back. Drag the inner edge to resize; dock it on either side from the rail or the settings menu.
 - **No status bar and no breadcrumb row.** Messages ("Saved", "Reloaded …") appear as a toast at the bottom of the editor area. The tab tooltip shows a file's path, and tabs whose names clash also show their folder.
 - **Palette:** a centred, Spotlight-style search field (⌘P files, ⌘T symbols, ⌘R symbols in this file, ⌘⇧P commands, ⌃G line).
-- **Terminal panel:** ⌘J hides it and keeps the shells running.
+- **Terminal panel:** off by default (including after Reset Layout); ⌘J shows it and keeps the shells running while hidden, ⌃` focuses it and ⌃⇧` opens another.
 
 ### Changes tree
 
@@ -69,7 +69,7 @@ How the app behaves:
 - **From Finder, the Dock or Spotlight**, it reopens your last workspace. On the very first launch it opens with no folder (nothing indexed) and an Open Folder button.
 - **From a terminal**, `slate [path] [--base REF]` opens that folder or file in a new window. The command is a small launcher inside the bundle (`Contents/Resources/bin/slate`). If you skipped `--install`, run *Shell Command: Install 'slate' Command in PATH* from the command palette.
 - **PATH:** apps started from Finder get a minimal PATH, so at launch Slate asks your login shell for its PATH. Homebrew's `rg` and `git` are found the same way as in your terminal, and terminal panes are login shells.
-- **One workspace per window.** Open Folder and the welcome page's folder list each start a new window.
+- **One workspace per window.** Open Folder, the welcome page's folder list and *File: New Window* (⌘⇧N — an empty window with no folder, like `slate --no-folder`) each start a new window. An empty window's welcome page and Files panel offer both Open Folder and Open File; picking either replaces the empty window.
 - **Icon:** `assets/macos/Slate.icns`. Regenerate it with `python3 scripts/make-icon.py assets/macos` (needs Pillow).
 
 **Requirements:**
@@ -101,6 +101,8 @@ On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt.
 | ⌘B / ⌘J | Toggle the navigator / the terminal panel. |
 | ⌘⇧E / ⌘⇧G | Navigator: Files / Changes (branch review). |
 | ⌘⇧P | Show all commands, including Reset Layout and Next Color Theme. |
+| ⌘⇧N | New Window: open a new empty window, then choose a file or folder there. Also in the command palette as *File: New Window*. |
+| ⌘O | Open Folder in a new window. |
 | ⌘S, ⌥⌘S, ⌘W | Save, save all, close tab. |
 | ⌘/ | Toggle comment. |
 | ⌥↑ / ⌥↓ | Move lines up / down. |

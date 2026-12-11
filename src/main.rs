@@ -35,6 +35,7 @@ ARGS:
 
 OPTIONS:
     --base REF    base ref for the Changes/review panel (default: master, then main, origin/…)
+    --no-folder   open an empty window (choose a file or folder there)
     -h, --help    show this help";
 
 fn workspace_for(p: &Path) -> PathBuf {
@@ -56,6 +57,7 @@ fn main() -> ExitCode {
     }
     let mut path: Option<PathBuf> = None;
     let mut base: Option<String> = None;
+    let mut no_folder_flag = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -63,6 +65,7 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
+            "--no-folder" => no_folder_flag = true,
             "--base" => base = args.next(),
             s if s.starts_with("--base=") => base = Some(s[7..].to_string()),
             // process serial number LaunchServices passes on older macOS
@@ -74,13 +77,19 @@ fn main() -> ExitCode {
             s => path = Some(PathBuf::from(s)),
         }
     }
+    if no_folder_flag && path.is_some() {
+        eprintln!("slate: --no-folder cannot be combined with PATH\n\n{USAGE}");
+        return ExitCode::from(2);
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // Launched from Finder / the Dock / Spotlight: no path and cwd is `/`. Reopen the last
     // workspace, or start folder-less (home dir, nothing indexed) with a welcome page.
     let launched_by_gui = path.is_none() && cwd == Path::new("/");
-    let mut no_folder = false;
+    let mut no_folder = no_folder_flag;
     let target = match path {
         Some(p) => if p.is_absolute() { p } else { cwd.join(p) },
+        // Explicit empty window (File: New Window): don't reopen the last workspace.
+        None if no_folder_flag => std::env::var_os("HOME").map(PathBuf::from).unwrap_or(cwd),
         None if launched_by_gui => match platform::recent_workspaces().into_iter().next() {
             Some(last) => last,
             None => {

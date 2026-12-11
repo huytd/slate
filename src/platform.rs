@@ -62,15 +62,34 @@ pub fn push_recent_workspace(root: &Path) {
     let _ = std::fs::write(f, serde_json::to_string_pretty(&list).unwrap_or_default());
 }
 
-/// Open `dir` in a new slate window (a new process; one workspace per window).
-pub fn open_window(dir: &Path) -> std::io::Result<()> {
+fn spawn_slate(args: &[&Path]) -> std::io::Result<()> {
     if let Some(app) = app_bundle() {
         // `open -n` registers the new instance with LaunchServices so it activates properly.
-        Command::new("open").arg("-n").arg("-a").arg(app).arg("--args").arg(dir).spawn()?;
+        let mut cmd = Command::new("open");
+        cmd.arg("-n").arg("-a").arg(app).arg("--args");
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.spawn()?;
     } else {
-        Command::new(std::env::current_exe()?).arg(dir).spawn()?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.spawn()?;
     }
     Ok(())
+}
+
+/// Open `path` (a folder, or a file whose repo/folder becomes the workspace) in a new
+/// slate window (a new process; one workspace per window).
+pub fn open_window(path: &Path) -> std::io::Result<()> {
+    spawn_slate(&[path])
+}
+
+/// Open a new empty (no-folder) slate window, where the user can choose a file or folder.
+pub fn open_new_window() -> std::io::Result<()> {
+    spawn_slate(&[Path::new("--no-folder")])
 }
 
 /// Symlink the bundle's `slate` launcher into a bin directory on PATH, so `slate .` works from a
