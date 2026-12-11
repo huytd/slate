@@ -110,8 +110,6 @@ fn langs() -> &'static Vec<Lang> {
                 .map(|&(kind, re, nested)| Pat { kind, re: Regex::new(re).expect(re), nested })
                 .collect(),
         };
-        const VIS: &str = r"(?:pub(?:\([^)]*\))?\s+)?";
-        let _ = VIS;
         vec![
             def(
                 &["rs"],
@@ -246,7 +244,9 @@ fn langs() -> &'static Vec<Lang> {
             ),
             def(&["toml"], &[(Module, r"^\s*\[\[?(?P<name>[^\]]+)\]\]?", None)]),
             def(&["css", "scss", "less"], &[(Variable, r"^\s*(?P<name>--[\w-]+|\$[\w-]+)\s*:", None)]),
-            def(&["sql"], &[(Type, r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:temp\w*\s+)?(?:table|view|function|procedure|index|type)\s+(?:if\s+not\s+exists\s+)?(?P<name>[\w.]+)", None)]),
+            // (?i:…) not (?i): index_workspace joins all patterns into one alternation, and a bare
+            // (?i) would leak into every pattern after this one.
+            def(&["sql"], &[(Type, r"(?i:^\s*create\s+(?:or\s+replace\s+)?(?:temp\w*\s+)?(?:table|view|function|procedure|index|type)\s+(?:if\s+not\s+exists\s+)?(?P<name>[\w.]+))", None)]),
             def(&["proto"], &[(Type, r"^\s*(?:message|enum|service)\s+(?P<name>\w+)", None), (Function, r"^\s*rpc\s+(?P<name>\w+)", None)]),
             def(&["tf", "hcl"], &[(Type, r#"^\s*(?:resource|data|module|variable|output)\s+"(?P<name>[^"]+)""#, None)]),
             def(&["nix"], &[(Variable, r"^\s*(?P<name>[A-Za-z_][\w-]*)\s*=", None)]),
@@ -258,7 +258,42 @@ fn langs() -> &'static Vec<Lang> {
 
 fn lang_for(path: &str) -> Option<&'static Lang> {
     let ext = Path::new(path).extension()?.to_str()?;
-    langs().iter().find(|l| l.exts.contains(&ext))
+    // Case-insensitive: macOS and Windows filesystems are, and `.RS`/`.CPP` files exist.
+    langs().iter().find(|l| l.exts.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+}
+
+/// Parse one `rg --no-heading --line-number --null` record: `path \0 lineno : text`.
+fn parse_record(rec: &[u8]) -> Option<(&[u8], u32, &[u8])> {
+    let nul = rec.iter().position(|&b| b == 0)?;
+    let rest = &rec[nul + 1..];
+    let colon = rest.iter().position(|&b| b == b':')?;
+    let lineno = std::str::from_utf8(&rest[..colon]).ok()?.parse().ok()?;
+    Some((&rec[..nul], lineno, &rest[colon + 1..]))
+}
+
+/// The right-hand side of the assignment `name = …`, skipping an optional type
+/// annotation between the name and the `=`. `None` for comparisons (`x == y`).
+fn assignment_rhs<'a>(line: &'a str, name_end: usize) -> Option<&'a str> {
+    let rest = &line[name_end..];
+    let eq = rest.find('=')?;
+    if !rest[..eq].chars().all(|c| c.is_whitespace() || c.is_alphanumeric() || c == '_' || matches!(c, ':' | '<' | '>' | '[' | ']' | ',' | '|' | '&')) {
+        return None;
+    }
+    if rest[eq + 1..].starts_with('=') {
+        return None; // `==`, not `=`
+    }
+    Some(rest[eq + 1..].trim_start())
+}
+
+/// Cut a line at the first comment marker, so trailing comments can't trigger heuristics.
+fn before_comment(s: &str) -> &str {
+    let mut end = s.len();
+    for marker in ["#", "//", "--"] {
+        if let Some(i) = s.find(marker) {
+            end = end.min(i);
+        }
+    }
+    &s[..end]
 }
 
 /// Comment prefix for "toggle comment", by extension.
@@ -303,8 +338,14 @@ fn scan_line(lang: &Lang, path: &Arc<str>, lineno: u32, line: &str, out: &mut Ve
             && let Some(n) = p.nested {
                 kind = n;
             }
-        // `const foo = () => …` / `let f = function` are functions in JS/TS.
-        if kind == Kind::Variable && (line.contains("=>") || line.contains("= function") || line.contains("= async")) {
+        // `const foo = () => …` / `let f = function` are functions in JS/TS. Only trust the
+        // closure tokens on the assignment's right-hand side, outside any trailing comment.
+        if kind == Kind::Variable
+            && assignment_rhs(line, m.end()).is_some_and(|r| {
+                let r = before_comment(r);
+                r.starts_with("function") || r.starts_with("async") || r.contains("=>")
+            })
+        {
             kind = Kind::Function;
         }
         out.push(Symbol {
@@ -470,11 +511,7 @@ pub fn index_workspace(root: &Path) -> Result<Index, String> {
                     let mut m: HashMap<Arc<str>, Vec<Symbol>> = HashMap::new();
                     let mut last: Option<(&[u8], Arc<str>)> = None;
                     for rec in chunk {
-                        // path \0 lineno : text
-                        let Some(nul) = rec.iter().position(|&b| b == 0) else { continue };
-                        let (p, rest) = (&rec[..nul], &rec[nul + 1..]);
-                        let Some(colon) = rest.iter().position(|&b| b == b':') else { continue };
-                        let Some(lineno) = std::str::from_utf8(&rest[..colon]).ok().and_then(|s| s.parse::<u32>().ok()) else { continue };
+                        let Some((p, lineno, text)) = parse_record(rec) else { continue };
                         let path = match &last {
                             Some((lp, a)) if *lp == p => a.clone(),
                             _ => {
@@ -488,8 +525,8 @@ pub fn index_workspace(root: &Path) -> Result<Index, String> {
                         if v.len() >= MAX_PER_FILE {
                             continue;
                         }
-                        let text = String::from_utf8_lossy(&rest[colon + 1..]);
-                        scan_line(lang, &path, lineno - 1, text.trim_end_matches('\r'), v);
+                        let text = String::from_utf8_lossy(text);
+                        scan_line(lang, &path, lineno.saturating_sub(1), text.trim_end_matches('\r'), v);
                     }
                     m
                 })
@@ -529,11 +566,7 @@ pub fn find_definitions(root: &Path, name: &str, from_file: Option<&str>) -> Res
     let mut found: Vec<Symbol> = vec![];
     let mut last: Option<(&[u8], Arc<str>)> = None;
     for rec in out.stdout.split(|&b| b == b'\n') {
-        // path \0 lineno : text
-        let Some(nul) = rec.iter().position(|&b| b == 0) else { continue };
-        let (p, rest) = (&rec[..nul], &rec[nul + 1..]);
-        let Some(colon) = rest.iter().position(|&b| b == b':') else { continue };
-        let Some(lineno) = std::str::from_utf8(&rest[..colon]).ok().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some((p, lineno, text)) = parse_record(rec) else { continue };
         let path = match &last {
             Some((lp, a)) if *lp == p => a.clone(),
             _ => {
@@ -543,9 +576,9 @@ pub fn find_definitions(root: &Path, name: &str, from_file: Option<&str>) -> Res
             }
         };
         let Some(lang) = lang_for(&path) else { continue };
-        let text = String::from_utf8_lossy(&rest[colon + 1..]);
+        let text = String::from_utf8_lossy(text);
         let mut here = vec![];
-        scan_line(lang, &path, lineno - 1, text.trim_end_matches('\r'), &mut here);
+        scan_line(lang, &path, lineno.saturating_sub(1), text.trim_end_matches('\r'), &mut here);
         found.extend(here.into_iter().filter(|s| &*s.name == name));
         if found.len() >= 500 {
             break;
@@ -644,6 +677,19 @@ mod tests {
         assert!(n.contains(&("render".into(), Kind::Method)));
         assert!(n.contains(&("gen".into(), Kind::Function)));
         assert!(!n.iter().any(|(s, _)| s == "if"));
+    }
+
+    #[test]
+    fn closure_promotion_ignores_comparisons_and_comments() {
+        // `=>` in a trailing comment must not turn the assignment into a function.
+        let n = names("a.py", "MAX = compute(1)  # returns => lazily\nFLAG = x == y\n");
+        assert!(n.contains(&("MAX".into(), Kind::Variable)));
+        assert!(n.contains(&("FLAG".into(), Kind::Variable)));
+        // …while a real closure still promotes, even with a type annotation.
+        let n = names("a.ts", "let cb: Callback = () => {};\n");
+        assert!(n.contains(&("cb".into(), Kind::Function)));
+        let n = names("a.lua", "-- a => b in a comment\nlocal f = function() end\n");
+        assert!(n.contains(&("f".into(), Kind::Function)));
     }
 
     #[test]
