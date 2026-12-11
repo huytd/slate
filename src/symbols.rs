@@ -358,25 +358,39 @@ impl Index {
 
     /// Exact-name definitions, best first.
     pub fn definitions(&self, name: &str, from_file: Option<&str>) -> Vec<Symbol> {
-        let mut v: Vec<Symbol> = self.iter().filter(|s| &*s.name == name).cloned().collect();
-        v.sort_by_key(|s| {
-            (
-                std::cmp::Reverse(s.kind.weight()),
-                from_file.map(|f| &*s.path != f).unwrap_or(true),
-                s.path.clone(),
-                s.line,
-            )
-        });
-        // `impl Foo` blocks aren't where Foo is defined; keep them only if nothing else matches.
-        if v.iter().any(|s| s.kind != Kind::Impl) {
-            v.retain(|s| s.kind != Kind::Impl);
-        }
-        // Variables are only useful as a definition when nothing else matches.
-        if v.iter().any(|s| s.kind != Kind::Variable) {
-            v.retain(|s| s.kind != Kind::Variable || from_file.is_some_and(|f| &*s.path == f));
-        }
-        v
+        rank(self.iter().filter(|s| &*s.name == name).cloned().collect(), from_file)
     }
+}
+
+/// Deduplicate and rank candidate definitions, best first.
+///
+/// Types and functions come first, then methods/modules/macros, then constants.
+/// `impl Foo` blocks are only kept when nothing better matches. Indented
+/// locals (`let x` inside a function) only matter in the file we're jumping
+/// from, but top-level variables (`export const config = …`, `MAX = 10`) are
+/// real cross-file definitions and are kept. Same-file definitions win ties,
+/// so a local helper beats an unrelated namesake elsewhere.
+pub fn rank(mut v: Vec<Symbol>, from_file: Option<&str>) -> Vec<Symbol> {
+    v.sort_by(|a, b| (&*a.path, a.line, a.col).cmp(&(&*b.path, b.line, b.col)));
+    v.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col && a.name == b.name);
+    v.sort_by_key(|s| {
+        (
+            std::cmp::Reverse(s.kind.weight()),
+            from_file.map(|f| &*s.path != f).unwrap_or(true),
+            s.path.clone(),
+            s.line,
+        )
+    });
+    // `impl Foo` blocks aren't where Foo is defined; keep them only if nothing else matches.
+    if v.iter().any(|s| s.kind != Kind::Impl) {
+        v.retain(|s| s.kind != Kind::Impl);
+    }
+    // Indented locals are only useful in the file we're jumping from; a
+    // top-level (indent 0) variable is a genuine definition anywhere.
+    if v.iter().any(|s| s.kind != Kind::Variable) {
+        v.retain(|s| s.kind != Kind::Variable || s.indent == 0 || from_file.is_some_and(|f| &*s.path == f));
+    }
+    v
 }
 
 /// Find `rg`: $SLATE_RG, PATH, then common install locations (GUI apps on macOS get a minimal PATH).
@@ -488,6 +502,56 @@ pub fn index_workspace(root: &Path) -> Result<Index, String> {
         idx.by_file.extend(p.into_iter().filter(|(_, v)| !v.is_empty()));
     }
     Ok(idx)
+}
+
+/// On-demand definition lookup for a single name.
+///
+/// The workspace index is built in the background and can lag behind edits or
+/// still be running when you jump, so a miss there is not proof that a symbol is
+/// undefined. This asks `rg` for every line mentioning `name`, then runs each
+/// file's language table over just those lines and keeps real definitions.
+pub fn find_definitions(root: &Path, name: &str, from_file: Option<&str>) -> Result<Vec<Symbol>, String> {
+    if name.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut cmd = rg(root);
+    cmd.args(["--no-heading", "--line-number", "--null", "--color", "never", "--no-messages"])
+        .args(["--hidden", "--glob", "!.git", "--max-columns", "1000", "--max-filesize", "4M"])
+        .args(["--fixed-strings", "--word-regexp", "--max-count", "2000"]);
+    for l in langs() {
+        for e in l.exts {
+            cmd.arg("--glob").arg(format!("*.{e}"));
+        }
+    }
+    cmd.arg("-e").arg(name);
+    let out = cmd.output().map_err(|e| format!("couldn't run ripgrep ({}): {e}", rg_path().display()))?;
+
+    let mut found: Vec<Symbol> = vec![];
+    let mut last: Option<(&[u8], Arc<str>)> = None;
+    for rec in out.stdout.split(|&b| b == b'\n') {
+        // path \0 lineno : text
+        let Some(nul) = rec.iter().position(|&b| b == 0) else { continue };
+        let (p, rest) = (&rec[..nul], &rec[nul + 1..]);
+        let Some(colon) = rest.iter().position(|&b| b == b':') else { continue };
+        let Some(lineno) = std::str::from_utf8(&rest[..colon]).ok().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let path = match &last {
+            Some((lp, a)) if *lp == p => a.clone(),
+            _ => {
+                let a: Arc<str> = String::from_utf8_lossy(p).trim_start_matches("./").into();
+                last = Some((p, a.clone()));
+                a
+            }
+        };
+        let Some(lang) = lang_for(&path) else { continue };
+        let text = String::from_utf8_lossy(&rest[colon + 1..]);
+        let mut here = vec![];
+        scan_line(lang, &path, lineno - 1, text.trim_end_matches('\r'), &mut here);
+        found.extend(here.into_iter().filter(|s| &*s.name == name));
+        if found.len() >= 500 {
+            break;
+        }
+    }
+    Ok(rank(found, from_file))
 }
 
 /// One text-search hit from `rg`.
@@ -604,5 +668,46 @@ mod tests {
                 Regex::new(r).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn rank_keeps_top_level_variables_but_drops_locals() {
+        let sym = |name: &str, kind: Kind, path: &str, line: u32, indent: u16| Symbol {
+            name: name.into(),
+            kind,
+            path: path.into(),
+            line,
+            col: 0,
+            indent,
+        };
+        let v = vec![
+            sym("config", Kind::Variable, "other.py", 3, 0), // top-level assignment in another file
+            sym("config", Kind::Variable, "other.py", 20, 8), // a local with the same name
+            sym("config", Kind::Function, "defs.py", 1, 0), // a real function definition
+            sym("config", Kind::Variable, "here.py", 9, 4), // a local in the origin file
+        ];
+        let ranked = rank(v, Some("here.py"));
+        let kept: Vec<(&str, u32)> = ranked.iter().map(|s| (&*s.path, s.line)).collect();
+        // Function first, then the same-file local, then the cross-file top-level
+        // variable; the cross-file local is dropped.
+        assert_eq!(kept, vec![("defs.py", 1), ("here.py", 9), ("other.py", 3)]);
+    }
+
+    #[test]
+    fn on_demand_definitions_find_saved_symbols() {
+        if Command::new(rg_path()).arg("--version").output().is_err() {
+            return; // ripgrep not installed: index features are unavailable anyway
+        }
+        let dir = std::env::temp_dir().join(format!("slate-syms-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "pub struct Engine;\npub fn build() {}\n").unwrap();
+        std::fs::write(dir.join("b.rs"), "fn use_it() { build(); Engine; missing; }\n").unwrap();
+        let defs = find_definitions(&dir, "build", Some("b.rs")).unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!((&*defs[0].path, defs[0].line, defs[0].kind), ("a.rs", 1, Kind::Function));
+        // A name that only ever appears in usage has no definition.
+        assert!(find_definitions(&dir, "missing", None).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

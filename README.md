@@ -120,10 +120,12 @@ On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt.
 1. On startup and whenever the window regains focus, `rg` runs once over the workspace. It uses the union of every language's definition patterns and respects .gitignore.
 2. Each hit is re-checked in-process against the patterns for that file's language, which yields the name, kind and column. On a 2-CPU VM this took about 0.2 s for a 150-file workspace.
 3. Saving a file rescans it in-process. Unsaved buffers are scanned live, so the outline and go-to-definition see your edits.
-4. Go-to-definition ranks candidates as follows:
+4. Go-to-definition (F12 / ⌘-click) consults the index plus the live symbols of the current buffer, then ranks candidates as follows:
    - Types and functions come first, then methods, modules and macros, then constants.
    - `impl Foo` blocks only count when nothing else matches.
-   - Variables only count when nothing else matches, or when they are in the current file.
+   - Indented locals only count in the current file; top-level variables (`export const config = …`, `MAX = 10`) are kept as cross-file definitions.
+   - One match jumps straight there; several open a picker.
+5. If the index has no definition — it is still building, or its patterns missed one — the name is looked up on demand: `rg` finds every line mentioning it and the same per-language patterns extract real definitions from those lines. A jump that still finds nothing just reports "No definition found" in the status bar; it never switches the navigator to Search. References remain available explicitly via ⇧F12.
 
 **Supported languages:** Rust, Python, JS/TS (including JSX/TSX, Vue and Svelte), Go, C/C++/ObjC/CUDA, Java, Kotlin, Scala, C#, Swift, Dart, Ruby, PHP, Lua, Zig, Elixir, shell, Haskell, OCaml, Lisp dialects, Markdown headings, TOML tables, CSS variables, SQL, protobuf, Terraform, Nix, Julia and R. To add a language, add a row to `langs()` in `src/symbols.rs`.
 

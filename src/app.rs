@@ -389,6 +389,8 @@ pub struct AppView {
     index: Index,
     index_ready: bool,
     index_rx: Option<Receiver<Result<Index, String>>>,
+    /// In-flight on-demand definition lookup (name, origin file, results).
+    def_rx: Option<(String, Option<String>, Receiver<Result<Vec<symbols::Symbol>, String>>)>,
     index_time: Option<Duration>,
     index_started: Instant,
     pub(crate) tree: FileTree,
@@ -503,6 +505,7 @@ impl AppView {
             index: Index::default(),
             index_ready: false,
             index_rx: None,
+            def_rx: None,
             index_time: None,
             index_started: Instant::now(),
             active_doc: None,
@@ -704,6 +707,26 @@ impl AppView {
         changed
     }
 
+    /// Drain the on-demand definition lookup. Kept separate from `pump` so a
+    /// jump never happens in the middle of rendering.
+    fn pump_definitions(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((word, from_rel, rx)) = self.def_rx.take() else { return false };
+        match rx.try_recv() {
+            Ok(r) => {
+                match r {
+                    Ok(defs) => self.resolve_definitions(&word, from_rel, defs, false, cx),
+                    Err(e) => self.set_status(e),
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.def_rx = Some((word, from_rel, rx));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+        }
+    }
+
     /// A PTY exited: drop its tab everywhere (including the hidden terminal panel).
     fn close_terminal(&mut self, n: u32) {
         let tab = Tab::Terminal(n);
@@ -714,6 +737,7 @@ impl AppView {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.pump(cx);
+        changed |= self.pump_definitions(cx);
         // window activation refresh (Finder-launch / focus regain)
         let active = cx.active_window().and_then(|h| h.update(cx, |_, window, _| window.is_window_active()).ok()).unwrap_or(false);
         if active && !self.was_active && self.last_focus_refresh.elapsed() > Duration::from_secs(3) {
@@ -841,6 +865,9 @@ impl AppView {
     }
 
     fn open(&mut self, path: &Path, line: Option<usize>, col: usize, record: bool, cx: &mut Context<Self>) {
+        // A manual open supersedes any in-flight definition lookup, so its
+        // late result can't yank you away from where you just went.
+        self.def_rx = None;
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
         if path.is_dir() {
             return;
@@ -954,8 +981,17 @@ impl AppView {
     }
 
     fn goto_definition(&mut self, word: &str, cx: &mut Context<Self>) {
+        // Supersede any lookup still in flight from an earlier click.
+        self.def_rx = None;
         let from_rel = self.active_doc.as_ref().and_then(|p| self.docs.get(p)).map(|e| e.read(cx).doc.rel.clone());
-        let mut defs = self.index.definitions(word, from_rel.as_deref());
+        let defs = self.indexed_definitions(word, from_rel.as_deref(), cx);
+        self.resolve_definitions(word, from_rel, defs, true, cx);
+    }
+
+    /// Definition candidates from the workspace index, merged with the live
+    /// symbols of the active buffer (which may have unsaved edits).
+    fn indexed_definitions(&self, word: &str, from_rel: Option<&str>, cx: &GpuiApp) -> Vec<symbols::Symbol> {
+        let mut defs = self.index.definitions(word, from_rel);
         if let Some(entity) = self.active_doc.clone().and_then(|p| self.docs.get(&p).cloned()) {
             let (rel, syms, cur_line) = {
                 let d = &entity.read(cx).doc;
@@ -972,11 +1008,34 @@ impl AppView {
                 defs.retain(|s| !(*s.path == *rel && s.line as usize == cur_line));
             }
         }
+        symbols::rank(defs, from_rel)
+    }
+
+    /// Jump to the only candidate, offer a picker for several, or — when the
+    /// index comes up empty — look the name up on demand before giving up.
+    /// A failed jump never hijacks the navigator; references are still
+    /// available explicitly via Find References.
+    fn resolve_definitions(
+        &mut self,
+        word: &str,
+        from_rel: Option<String>,
+        defs: Vec<symbols::Symbol>,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
         match defs.len() {
-            0 => {
-                self.set_status(format!("No definition found for ‘{word}’ — showing references"));
-                self.find_references(word);
+            0 if retry && !word.is_empty() => {
+                self.set_status(format!("Looking for definition of ‘{word}’…"));
+                let (tx, rx) = channel();
+                let root = self.root.clone();
+                let name = word.to_string();
+                let from = from_rel.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(symbols::find_definitions(&root, &name, from.as_deref()));
+                });
+                self.def_rx = Some((word.to_string(), from_rel, rx));
             }
+            0 => self.set_status(format!("No definition found for ‘{word}’")),
             1 => {
                 let s = &defs[0];
                 let p = self.root.join(&*s.path);
