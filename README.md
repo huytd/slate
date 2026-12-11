@@ -3,9 +3,9 @@
 A small, fast native code editor written in Rust. It has four main features:
 
 - **Jump to any symbol.** Functions, types, methods, constants and variables, with no LSP. A single ripgrep pass indexes the workspace, then a per-language regex table extracts names and kinds.
-- **Terminal panes.** Real PTY shells (alacritty_terminal) with 256/true colour, alternate screen (vim, less, htop), mouse selection and scrollback.
+- **Terminal panes.** Real PTY shells (alacritty_terminal) with 256/true colour, alternate screen (vim, less, htop), mouse selection and scrollback. A terminal tab closes when its shell exits.
 - **Drag-and-drop layout.** Every panel is a tab. Drag a tab to split any edge or stack tabs. The layout is saved per workspace.
-- **Branch review.** Shows the merge-base of your base branch against the working tree: every commit on the branch plus staged, unstaged and untracked changes. Each file is shown as a full-file diff with word-level highlights. Open files get gutter markers against the base.
+- **Branch review.** Shows the merge-base of your base branch against the working tree: every commit on the branch plus staged, unstaged and untracked changes. Each changed file opens as an editable view of the working file with added/modified/deleted gutter markers and line tints; a diff button switches to the full-file unified diff with word-level highlights. Open files also get the same gutter markers against the base.
 
 ## The window
 
@@ -25,7 +25,7 @@ Built-in **Slate Warm** theme (other syntect themes are in the settings menu), L
 ```
 
 - **Tabs live in the title row.** Every tab group is a card whose pill tabs sit on the window background. On macOS the top-left group leaves room for the window buttons, then back / forward. Empty title-row space drags the window, and double-clicking it zooms. Each group has a **⋯** menu (Split Right, Split Down, Close Others, Close All, Reveal in Files). Terminal groups also have **+**.
-- **Navigator (right):** a segmented switch between **Files** (tree with git colours), **Changes** (the branch diff as a collapsible tree; see below), **Outline** (symbols in the current file, with the one around the cursor named in the header) and **Search** (find in files). Its footer shows the branch, the change count, the cursor position (hover for language, line endings and indentation; click for Go to Line), a terminal-panel toggle and the settings menu. ⌘B hides it, and a "‹ Files" pill in the title row brings it back.
+- **Navigator (left or right):** a segmented switch between **Files** (tree with git colours), **Changes** (the branch diff as a collapsible tree; see below), **Outline** (symbols in the current file, with the one around the cursor named in the header) and **Search** (find in files). Its footer shows the branch, the change count, the cursor position (hover for language, line endings and indentation; click for Go to Line), a left/right dock toggle, a terminal-panel toggle and the settings menu. ⌘B hides it, and a "‹ Files" pill in the title row brings it back. Drag the inner edge to resize; dock it on either side from the footer or the settings menu.
 - **No status bar and no breadcrumb row.** Messages ("Saved", "Reloaded …") appear as a toast at the bottom of the editor area. The tab tooltip shows a file's path, and tabs whose names clash also show their folder.
 - **Palette:** a centred, Spotlight-style search field (⌘P files, ⌘T symbols, ⌘R symbols in this file, ⌘⇧P commands, ⌃G line).
 - **Terminal panel:** ⌘J hides it and keeps the shells running.
@@ -36,8 +36,8 @@ Shows changes since the merge-base of the base branch. That covers every commit 
 - Single-child folder chains merge into one row (`ui/widgets`).
 - Each folder shows how many changed files it holds, or a ✓ once all of them are viewed.
 - Files show their status letter (A M D R U). Hovering a file shows `+added −deleted` and a ✓ to mark it viewed. Viewed files are struck through.
-- Click a file for its full-file diff, or double-click to open it in the editor.
-- In the diff view, `]` / `[` and `n` / `p` follow the tree's order, and `v` marks the file viewed and jumps to the next unviewed one.
+- Click a file to open it in the review pane, already editable, with change markers and line tints. A toolbar button switches to the unified diff; `e` opens the file as a normal editor tab.
+- In the unified diff, `]` / `[` and `n` / `p` follow the tree's order, and `v` marks the file viewed and jumps to the next unviewed one. Double-click a line (or press `i`) to return to the editable view at that line.
 - The header holds the base ref (editable), the line totals, collapse/expand-all and refresh.
 
 ## Build and run

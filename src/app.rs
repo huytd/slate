@@ -53,11 +53,14 @@ struct Settings {
     theme: String,
     #[serde(default = "def_true")]
     minimap: bool,
+    /// Dock the navigator on the left instead of the right.
+    #[serde(default)]
+    nav_left: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 13.5, theme: BUILTIN_THEME.into(), minimap: true }
+        Settings { font_size: 13.5, theme: BUILTIN_THEME.into(), minimap: true, nav_left: false }
     }
 }
 
@@ -81,6 +84,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("View: Show Files", "⌘⇧E"),
     ("View: Show Changes", "⌘⇧G"),
     ("View: Toggle Navigator", "⌘B"),
+    ("View: Dock Navigator Left", ""),
+    ("View: Dock Navigator Right", ""),
     ("View: Toggle Terminal Panel", "⌘J"),
     ("View: Toggle Minimap", ""),
     ("View: Show Outline", ""),
@@ -356,6 +361,8 @@ enum MenuAction {
     ResetLayout,
     TogglePanel,
     HideNav,
+    DockNavLeft,
+    DockNavRight,
     ToggleMinimap,
     OpenDiff(usize),
     OpenInEditor { rel: String, line: usize },
@@ -678,15 +685,31 @@ impl AppView {
             changed = true;
         }
         // terminal output wakes its pane via the ticker; also pump here
-        for entity in self.terms.values() {
+        let mut exited_terms = vec![];
+        for (&n, entity) in self.terms.iter() {
             if entity.read(cx).pane.has_pending() {
                 let _ = entity.update(cx, |v, cx| {
                     v.pane.pump(cx);
                     cx.notify();
                 });
             }
+            if entity.read(cx).pane.exited {
+                exited_terms.push(n);
+            }
+        }
+        for n in exited_terms {
+            self.close_terminal(n);
+            changed = true;
         }
         changed
+    }
+
+    /// A PTY exited: drop its tab everywhere (including the hidden terminal panel).
+    fn close_terminal(&mut self, n: u32) {
+        let tab = Tab::Terminal(n);
+        self.layout.remove_tab(&tab);
+        self.hidden_panel.retain(|t| *t != tab);
+        self.forget_tab(&tab);
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -1118,6 +1141,15 @@ impl AppView {
         cx.notify();
     }
 
+    fn set_nav_side(&mut self, left: bool, cx: &mut Context<Self>) {
+        if self.settings.nav_left == left {
+            return;
+        }
+        self.settings.nav_left = left;
+        self.save_settings();
+        cx.notify();
+    }
+
     fn save_settings(&self) {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -1171,6 +1203,8 @@ impl AppView {
             "View: Show Files" => self.show_view(View::Explorer),
             "View: Show Changes" => self.show_view(View::Scm),
             "View: Toggle Navigator" => self.nav_visible = !self.nav_visible,
+            "View: Dock Navigator Left" => self.set_nav_side(true, cx),
+            "View: Dock Navigator Right" => self.set_nav_side(false, cx),
             "View: Toggle Terminal Panel" => self.toggle_panel(cx),
             "View: Toggle Minimap" => {
                 self.settings.minimap = !self.settings.minimap;
@@ -1378,6 +1412,20 @@ impl AppView {
             ReviewAction::OpenDiff(i) => {
                 self.review.open(i, false);
                 self.show_review(cx);
+                // The review pane opens editable by default: focus the working file
+                // so typing works immediately (no extra click or double-click).
+                if self.review.editing
+                    && let Some(path) = self
+                        .review
+                        .repo
+                        .as_ref()
+                        .zip(self.review.current)
+                        .and_then(|(r, c)| r.entries.get(c).map(|e| r.top.join(&e.path)))
+                {
+                    self.ensure_editor(&path, cx);
+                    self.active_doc = Some(path.clone());
+                    self.focus_editor = Some(path);
+                }
             }
             ReviewAction::OpenInEditor { rel, line } => {
                 let top = self.review.repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| self.root.clone());
@@ -1513,6 +1561,10 @@ impl AppView {
         v.push(("—".into(), MenuAction::HidePanel));
         v.push((format!("Hide Navigator   {}", key_label("⌘B")), MenuAction::HideNav));
         v.push((
+            if self.settings.nav_left { "Dock Navigator Right".into() } else { "Dock Navigator Left".into() },
+            if self.settings.nav_left { MenuAction::DockNavRight } else { MenuAction::DockNavLeft },
+        ));
+        v.push((
             format!("{} Terminal Panel   {}", if self.panel_visible() { "Hide" } else { "Show" }, key_label("⌘J")),
             MenuAction::TogglePanel,
         ));
@@ -1597,6 +1649,8 @@ impl AppView {
             MenuAction::ResetLayout => self.reset_layout(cx),
             MenuAction::TogglePanel => self.toggle_panel(cx),
             MenuAction::HideNav => self.nav_visible = false,
+            MenuAction::DockNavLeft => self.set_nav_side(true, cx),
+            MenuAction::DockNavRight => self.set_nav_side(false, cx),
             MenuAction::ToggleMinimap => {
                 self.settings.minimap = !self.settings.minimap;
                 self.save_settings();
@@ -1929,9 +1983,13 @@ impl AppView {
                     window.start_window_move();
                 }
             });
+        // When the navigator is docked on the left it sits under the macOS traffic
+        // lights, so this tab bar only reserves room for the back/forward buttons.
+        let traffic_here = is_top_left && !(self.nav_visible && self.settings.nav_left);
         if is_top_left {
-            tabbar = tabbar.child(div().w(px(TRAFFIC_W + NAV_BTNS_W)).flex_none());
+            tabbar = tabbar.child(div().w(px(if traffic_here { TRAFFIC_W + NAV_BTNS_W } else { NAV_BTNS_W })).flex_none());
             // back/forward (drawn in the inset region)
+            let btn_left = if traffic_here { TRAFFIC_W } else { 0.0 };
             let (can_back, can_fwd) = (!self.back.is_empty(), !self.fwd.is_empty());
             let e = entity.clone();
             let th_back = th.clone();
@@ -1979,7 +2037,7 @@ impl AppView {
                     });
                 })
                 .tooltip(move |_, cx| tooltip_any(format!("Go Forward ({})", key_label(if MAC { "⌃⇧-" } else { "Alt+→" })), th_fwd.clone(), cx));
-            tabbar = tabbar.child(div().absolute().left(px(TRAFFIC_W)).top(px((TAB_BAR_H - 22.0) / 2.0)).flex().gap(px(2.)).child(back_btn).child(fwd_btn));
+            tabbar = tabbar.child(div().absolute().left(px(btn_left)).top(px((TAB_BAR_H - 22.0) / 2.0)).flex().gap(px(2.)).child(back_btn).child(fwd_btn));
         }
 
         let mut pills = div().id("tab-pills-scroll").flex_1().min_w_0().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll();
@@ -2230,7 +2288,8 @@ impl AppView {
             .rounded(px(8.))
             .border_1()
             .border_color(th.border)
-            .bg(body_bg);
+            .bg(body_bg)
+            .overflow_hidden();
         body = body.child(div().absolute().inset_0().child(self.bounds_recorder(&entity, leaf_id, true)));
         body = body.child(content);
         if self.dragging_tab.is_some() {
@@ -2304,7 +2363,7 @@ impl AppView {
         }
     }
 
-    fn review_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn review_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme.clone();
         let entity = cx.entity();
         let Some(repo) = self.review.repo.clone() else {
@@ -2387,7 +2446,42 @@ impl AppView {
                     entity.clone(),
                     th.clone(),
                 ))
+                .child(mk_btn(
+                    "diff-edit",
+                    if self.review.editing { icons::DIFF } else { icons::FILE_CODE },
+                    if self.review.editing { "Show Diff".into() } else { "Edit Here (i)".into() },
+                    self.review.editing,
+                    DiffAct::ToggleEdit,
+                    entity.clone(),
+                    th.clone(),
+                ))
                 .child(mk_btn("diff-open", icons::GO_TO_FILE, "Open File (e)".into(), false, DiffAct::OpenInEditor, entity.clone(), th.clone()));
+        }
+
+        // Edit the working file inside the review pane (double-click a line, `i`, or
+        // the toolbar button). The diff itself is one click away again.
+        if self.review.editing {
+            let path = repo.top.join(&entry.path);
+            self.active_doc = Some(path.clone());
+            let entity = self.ensure_editor(&path, cx);
+            let markers = self.review.markers_for_path(&path);
+            let owned = EditorCtx {
+                syntax: self.syntax.clone(),
+                theme: th.clone(),
+                font_size: self.settings.font_size,
+                markers,
+                minimap: self.settings.minimap,
+            };
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .min_h_0()
+                .child(toolbar)
+                .child(editor_element(entity, owned, window, cx))
+                .into_any_element();
         }
 
         let active_range = fd.as_ref().and_then(|fd| self.review.active.and_then(|a| Some((fd.hunks.get(a).copied()?, fd.hunk_ends.get(a).copied()?))));
@@ -2420,7 +2514,7 @@ impl AppView {
                 let _ = e_focus.update(cx, |a, cx| {
                     a.review_focus.focus(window, cx);
                     if ev.click_count >= 2 {
-                        a.review_open_line_at(ev.position, cx);
+                        a.review_edit_at(ev.position, cx);
                     }
                     cx.notify();
                 });
@@ -2444,19 +2538,41 @@ impl AppView {
         wrap.into_any_element()
     }
 
-    fn review_open_line_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Enter review edit mode at the line under the pointer.
+    fn review_edit_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(bounds) = self.review.last_bounds else { return };
         let Some(fd) = self.review.current_fd() else { return };
         let line_h = self.review.last_line_h.max(1.0);
+        let char_w = self.review.last_char_w.max(1.0);
         let row = self.review.last_first + ((f32::from(pos.y - bounds.top())) / line_h).floor().max(0.0) as usize;
-        let Some(rel) = self.review.repo.as_ref().map(|r| r.entries[self.review.current.unwrap_or(0)].path.clone()) else { return };
-        let line = fd.lines[row.min(fd.lines.len().saturating_sub(1))..]
-            .iter()
-            .find(|l| l.new > 0)
-            .map(|l| l.new as usize - 1)
-            .unwrap_or(0);
-        let top = self.review.repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| self.root.clone());
-        self.open(&top.join(rel), Some(line), 0, true, cx);
+        let code_x = f32::from(bounds.left()) + self.review.last_gutter_w + 6.0 - self.review.scroll_x;
+        let col = (((f32::from(pos.x) - code_x) / char_w).round() as usize).max(0);
+        // Deletion-only lines have no working-file line; use the nearest one.
+        let line = if fd.lines.is_empty() {
+            0
+        } else {
+            let idx = row.min(fd.lines.len() - 1);
+            fd.lines[..=idx]
+                .iter()
+                .rev()
+                .find(|l| l.new > 0)
+                .or_else(|| fd.lines[idx..].iter().find(|l| l.new > 0))
+                .map(|l| l.new as usize - 1)
+                .unwrap_or(0)
+        };
+        self.review_edit_here(line, col, cx);
+    }
+
+    fn review_edit_here(&mut self, line: usize, col: usize, cx: &mut Context<Self>) {
+        let Some(repo) = self.review.repo.as_ref() else { return };
+        let Some(cur) = self.review.current.filter(|&c| c < repo.entries.len()) else { return };
+        let path = repo.top.join(&repo.entries[cur].path);
+        let entity = self.ensure_editor(&path, cx);
+        entity.update(cx, |v, _| v.doc.goto(line, col));
+        self.review.editing = true;
+        self.active_doc = Some(path.clone());
+        self.focus_editor = Some(path);
+        cx.notify();
     }
 
     fn diff_toolbar(&mut self, act: DiffAct, cx: &mut Context<Self>) {
@@ -2483,6 +2599,17 @@ impl AppView {
                         self.apply_review_action(ReviewAction::OpenDiff(n), cx);
                         return;
                     }
+                }
+            }
+            DiffAct::ToggleEdit => {
+                if self.review.editing {
+                    self.review.editing = false;
+                    self.focus_review(cx);
+                } else {
+                    let fd = self.review.current_fd();
+                    let line = self.review.top_new_line(&fd);
+                    self.review_edit_here(line, 0, cx);
+                    return;
                 }
             }
             DiffAct::OpenInEditor => {
@@ -2562,6 +2689,10 @@ impl AppView {
                 self.diff_toolbar(DiffAct::OpenInEditor, cx);
                 true
             }
+            "i" if !m.shift => {
+                self.diff_toolbar(DiffAct::ToggleEdit, cx);
+                true
+            }
             "j" | "down" => {
                 self.review.scroll_y += line_h;
                 cx.notify();
@@ -2596,39 +2727,45 @@ impl AppView {
     fn navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme.clone();
         let entity = cx.entity();
+        let left = self.settings.nav_left;
         let mut col = div()
             .relative()
             .w(px(self.nav_width))
             .flex_none()
             .flex()
             .flex_col()
-            .pr(px(GAP))
             .pb(px(GAP));
+        col = if left { col.pl(px(GAP)) } else { col.pr(px(GAP)) };
 
-        // resize handle on the left edge
+        // resize handle on the inner edge
         {
             let e = entity.clone();
-            col = col.child(
-                div()
-                    .id("nav-resize")
-                    .absolute()
-                    .left(px(-3.))
-                    .top(px(0.))
-                    .bottom(px(0.))
-                    .w(px(6.))
-                    .cursor_col_resize()
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = e.update(cx, |a, cx| {
-                            a.dragging_nav = true;
-                            cx.notify();
-                        });
-                    }),
-            );
+            let mut handle = div()
+                .id("nav-resize")
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(6.))
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = e.update(cx, |a, cx| {
+                        a.dragging_nav = true;
+                        cx.notify();
+                    });
+                });
+            handle = if left { handle.right(px(-3.)) } else { handle.left(px(-3.)) };
+            col = col.child(handle);
         }
 
-        // switcher in the title row
-        col = col.child(self.nav_switcher(&th, &entity));
+        // switcher in the title row; leave room for the macOS traffic lights when
+        // the navigator is the leftmost column.
+        let sw = self.nav_switcher(&th, &entity);
+        if left && MAC {
+            col = col.child(div().h(px(TAB_BAR_H)).w_full().flex_none().flex_col().pl(px(TRAFFIC_W)).child(sw));
+        } else {
+            col = col.child(sw);
+        }
 
         // card
         let mut card = div()
@@ -2657,6 +2794,7 @@ impl AppView {
         let compact = self.nav_width < 300.0;
         let mut track = div()
             .h(px(TAB_BAR_H))
+            .w_full()
             .flex_none()
             .flex()
             .items_center()
@@ -2970,6 +3108,21 @@ impl AppView {
                     .tooltip(move |_, cx| tooltip_any(tip.clone(), th_tip3.clone(), cx))
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| a.open_goto_line(cx));
+                    }),
+            );
+        }
+        {
+            let nav_left = self.settings.nav_left;
+            let e = entity.clone();
+            let (icon, tip) = if nav_left {
+                (icons::LAYOUT_SIDEBAR_RIGHT, "Dock Navigator Right")
+            } else {
+                (icons::LAYOUT_SIDEBAR_LEFT, "Dock Navigator Left")
+            };
+            foot = foot.child(
+                icons::icon_button("foot-dock", icon, tip, &th, 22.0, 15.0, false)
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| a.set_nav_side(!nav_left, cx));
                     }),
             );
         }
@@ -3461,7 +3614,11 @@ impl AppView {
     fn root_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging_nav {
             let w = f32::from(window.bounds().size.width);
-            self.nav_width = (w - f32::from(ev.position.x) + 3.0).clamp(230.0, 560.0);
+            self.nav_width = if self.settings.nav_left {
+                (f32::from(ev.position.x) + 3.0).clamp(230.0, 560.0)
+            } else {
+                (w - f32::from(ev.position.x) + 3.0).clamp(230.0, 560.0)
+            };
             cx.notify();
             return;
         }
@@ -3577,6 +3734,7 @@ enum DiffAct {
     PrevFile,
     NextFile,
     ToggleViewed,
+    ToggleEdit,
     OpenInEditor,
 }
 
@@ -3819,14 +3977,14 @@ impl Render for AppView {
             .flex()
             .flex_col()
             .pl(px(GAP))
+            .pr(px(GAP))
             .pb(px(GAP));
-        if !self.nav_visible {
-            main_div = main_div.pr(px(GAP));
-        }
         main_div = main_div.child(main_el);
+        if self.nav_visible && self.settings.nav_left {
+            root_el = root_el.child(self.navigator(window, cx));
+        }
         root_el = root_el.child(main_div);
-
-        if self.nav_visible {
+        if self.nav_visible && !self.settings.nav_left {
             root_el = root_el.child(self.navigator(window, cx));
         }
 

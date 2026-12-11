@@ -41,7 +41,10 @@ pub struct Review {
     pub base_input: Entity<TextInput>,
     base: Option<String>,
     refreshing: bool,
-    cache: HashMap<String, Arc<FileDiff>>,
+    /// Cached diffs, tagged with the repo generation they were loaded for. A stale
+    /// entry stays visible until its replacement arrives, so refreshing never blanks
+    /// the diff pane.
+    cache: HashMap<String, (u64, Arc<FileDiff>)>,
     pending: HashSet<String>,
     markers: HashMap<String, Arc<HashMap<usize, Marker>>>,
     viewed: HashMap<String, String>,
@@ -50,6 +53,8 @@ pub struct Review {
     syntax: Arc<Syntax>,
     // diff view state
     pub current: Option<usize>,
+    /// Show the working file editor inside the review pane instead of the diff.
+    pub editing: bool,
     pub scroll_y: f32,
     pub scroll_x: f32,
     pub active: Option<usize>,
@@ -170,6 +175,7 @@ impl Review {
             rx,
             syntax,
             current: None,
+            editing: true,
             scroll_y: 0.0,
             scroll_x: 0.0,
             active: None,
@@ -247,12 +253,19 @@ impl Review {
                     let mut rows = vec![];
                     self.tree.walk(0, "", None, &|_| false, &mut rows);
                     self.order = rows.iter().filter_map(|r| if let CRow::File { idx, .. } = r { Some(*idx) } else { None }).collect();
+                    let live: HashSet<String> = repo.entries.iter().map(|e| e.path.clone()).collect();
                     self.repo = Some(repo);
                     self.error = None;
                     self.refreshing = false;
-                    self.cache.clear();
+                    // Keep old diffs (tagged with the previous generation) on screen
+                    // while their replacements load.
+                    self.cache.retain(|path, _| live.contains(path));
                     self.pending.clear();
                     self.markers.clear();
+                    // Reload the diff that was open before the refresh.
+                    if let Some(cur) = self.current {
+                        self.request(cur);
+                    }
                 }
                 Msg::Repo(Err(e)) => {
                     self.error = Some(e);
@@ -263,8 +276,11 @@ impl Review {
                     if self.repo.as_ref().is_some_and(|r| r.generation == generation) {
                         self.markers.insert(path.clone(), Arc::new(markers_for(&fd)));
                         let is_current = self.current.and_then(|i| self.repo.as_ref().map(|r| r.entries[i].path == path)).unwrap_or(false);
-                        self.cache.insert(path, fd.clone());
-                        if is_current {
+                        // If a diff for this file is already on screen, swap it in place
+                        // instead of re-seeding the hunk/scroll state.
+                        let had = self.cache.contains_key(&path);
+                        self.cache.insert(path, (generation, fd.clone()));
+                        if is_current && !had {
                             self.on_current_loaded(&fd);
                         }
                     }
@@ -277,7 +293,8 @@ impl Review {
     fn request(&mut self, idx: usize) {
         let Some(repo) = &self.repo else { return };
         let e = repo.entries[idx].clone();
-        if self.cache.contains_key(&e.path) || !self.pending.insert(e.path.clone()) {
+        let fresh = self.cache.get(&e.path).is_some_and(|(generation, _)| *generation == repo.generation);
+        if fresh || !self.pending.insert(e.path.clone()) {
             return;
         }
         let (top, mb, generation) = (repo.top.clone(), repo.mb.clone(), repo.generation);
@@ -347,8 +364,13 @@ impl Review {
             acc.push('/');
             self.collapsed.remove(&acc);
         }
-        if let Some(fd) = self.cache.get(&path).cloned() {
+        let stale = self.repo.as_ref().zip(self.cache.get(&path)).is_some_and(|(repo, (generation, _))| *generation != repo.generation);
+        if let Some((_, fd)) = self.cache.get(&path) {
+            let fd = fd.clone();
             self.on_current_loaded(&fd);
+            if stale {
+                self.request(idx);
+            }
         } else {
             self.request(idx);
         }
@@ -391,7 +413,7 @@ impl Review {
     pub fn current_fd(&self) -> Option<Arc<FileDiff>> {
         let repo = self.repo.as_ref()?;
         let cur = self.current.filter(|&c| c < repo.entries.len())?;
-        self.cache.get(&repo.entries[cur].path).cloned()
+        self.cache.get(&repo.entries[cur].path).map(|(_, fd)| fd.clone())
     }
 
     /// Next / previous file in tree order.
@@ -928,7 +950,7 @@ impl Element for DiffElement {
                 Kind::Del => "−",
             };
             if !mark.is_empty() {
-                let run = TextRun { len: 1, font: mono.clone(), color: nc, background_color: None, underline: None, strikethrough: None };
+                let run = TextRun { len: mark.len(), font: mono.clone(), color: nc, background_color: None, underline: None, strikethrough: None };
                 let shaped = window.text_system().shape_line(SharedString::from(mark), px(font_size), &[run], None);
                 let x = f32::from(bounds.left()) + (2 * numw + 2) as f32 * m.char_w;
                 draw_lines.push((point(px(x), px(y)), shaped));

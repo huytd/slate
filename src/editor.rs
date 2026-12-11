@@ -1076,6 +1076,21 @@ impl Element for EditorElement {
         for (k, line) in (prep.first..prep.last).enumerate() {
             let y = prep.y0 + k as f32 * m.line_h;
             let line_rect = Bounds::new(point(prep.text_rect.left(), px(y)), size(prep.text_rect.size.width, px(m.line_h)));
+            // Inline change tint when this file is shown from the review pane.
+            if let Some(mk) = self.ctx.markers.as_ref().and_then(|mm| mm.get(&line)).copied() {
+                let (c, deleted) = match mk {
+                    Marker::Added => (th2.git_added, false),
+                    Marker::Modified => (th2.git_modified, false),
+                    Marker::DeletedAbove => (th2.git_deleted, true),
+                };
+                quads.push(fill(line_rect, mul_alpha(c, if deleted { 0.05 } else { 0.08 })));
+                if deleted {
+                    quads.push(fill(
+                        Bounds::new(point(line_rect.left(), line_rect.top()), size(line_rect.size.width, px(1.5))),
+                        mul_alpha(c, 0.7),
+                    ));
+                }
+            }
             let text = &prep.texts[k];
             let disp = &prep.displays[k];
             let line_start = {
@@ -1446,6 +1461,12 @@ impl EditorElement {
                             draw(&text[b..e], tok.color, &mut col, quads);
                         }
                         b = e;
+                    }
+                    // Tokens can be a frame stale while the line is being edited;
+                    // never slice the tail from the middle of a UTF-8 character.
+                    let mut b = b.min(text.len());
+                    while b < text.len() && !text.is_char_boundary(b) {
+                        b += 1;
                     }
                     if b < text.len() {
                         draw(&text[b..], probe.fg, &mut col, quads);
