@@ -24,6 +24,8 @@ pub enum PanelAction {
 }
 
 pub const ROW_H: f32 = 22.0;
+/// Slightly roomier than sidebar rows: search results live in the editor pane.
+const SEARCH_ROW_H: f32 = 28.0;
 const INDENT: f32 = 12.0;
 
 fn row_el(th: &Theme, selected: bool, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
@@ -499,7 +501,10 @@ impl Search {
         let th = th.clone();
         let mut counts: HashMap<Arc<str>, usize> = HashMap::new();
         for h in &self.results {
-            *counts.entry(h.path.clone()).or_insert(0) += 1;
+            // Badge counts matched lines, not context lines.
+            if !h.spans.is_empty() {
+                *counts.entry(h.path.clone()).or_insert(0) += 1;
+            }
         }
         let mut rows: Vec<(bool, usize)> = vec![];
         let mut last: Option<&Arc<str>> = None;
@@ -518,16 +523,24 @@ impl Search {
         let scroll = self.scroll.clone();
         let root = self.root.clone();
         let th_after = th.clone();
+        let mono = crate::icons::mono_family();
         let list = uniform_list("search-results", rows.len(), move |range, _w, _cx| {
             let mut items = vec![];
-            for &(header, i) in &rows[range] {
+            let start = range.start;
+            for (n, &(header, i)) in rows[range].iter().enumerate() {
                 let h = &results[i];
+                // Last row of this file's group gets a hairline separator so
+                // files don't run into each other. Drawn absolutely inside the
+                // row to keep uniform_list's fixed row height intact.
+                let group_end = rows.get(start + n + 1).is_some_and(|r| r.0);
                 if header {
                     let open = !collapsed.contains(&h.path);
                     let (dir, name) = h.path.rsplit_once('/').unwrap_or(("", &h.path));
                     let (g, gc) = file_icon(name);
                     let n = counts.get(&h.path).copied().unwrap_or(0).to_string();
-                    let mut row = row_el(&th, false, ("search-head", i)).pl(px(8.));
+                    let hover = th.hover;
+                    // File header: a distinct band so each file block starts visibly.
+                    let mut row = div().id(("search-head", i)).relative().h(px(SEARCH_ROW_H)).w_full().flex().items_center().flex_none().rounded(px(5.)).px(px(6.)).bg(th.list_sel).hover(move |this| this.bg(hover));
                     row = row
                         .child(twistie_el(open, &th))
                         .child(div().w(px(24.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, gc)))
@@ -556,6 +569,10 @@ impl Search {
                             cx.notify();
                         });
                     });
+                    if group_end {
+                        let bc = th.border_strong;
+                        row = row.child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).h(px(1.)).bg(bc));
+                    }
                     items.push(row);
                 } else {
                     let text = h.text.trim_start().to_string();
@@ -576,13 +593,22 @@ impl Search {
                     if pos < chars.len() {
                         segs.push((chars[pos..].iter().collect(), false));
                     }
-                    let mut row = row_el(&th, false, ("search-hit", i)).pl(px(36.)).pr(px(8.));
-                    let mut inner = div().flex().items_center().min_w_0().flex_1();
+                    // Line-number gutter + monospace text. Context lines (no
+                    // spans) are dimmed so the matched lines stand out.
+                    let is_match = !h.spans.is_empty();
+                    let base_col = if is_match { th.text_ui } else { th.faint };
+                    let gut_col = if is_match { th.lnum } else { th.fainter };
+                    let hover = th.hover;
+                    let mut row = div().id(("search-hit", i)).relative().h(px(SEARCH_ROW_H)).w_full().flex().items_center().flex_none().rounded(px(5.)).px(px(6.)).hover(move |this| this.bg(hover));
+                    row = row.child(
+                        div().w(px(40.)).flex_none().pr(px(8.)).text_size(px(11.5)).text_color(gut_col).text_align(gpui::TextAlign::Right).font_family(mono.clone()).child((h.line + 1).to_string()),
+                    );
+                    let mut inner = div().flex().items_center().min_w_0().flex_1().overflow_hidden().font_family(mono.clone());
                     for (seg, hot) in segs {
                         if hot {
-                            inner = inner.child(div().flex_none().bg(th.find_match).text_size(px(12.5)).text_color(th.text).child(seg));
+                            inner = inner.child(div().flex_none().bg(th.find_match).rounded(px(2.)).px(px(1.)).text_size(px(12.5)).text_color(th.text).child(seg));
                         } else {
-                            inner = inner.child(div().flex_none().text_size(px(12.5)).text_color(th.text_ui).child(seg));
+                            inner = inner.child(div().flex_none().text_size(px(12.5)).text_color(base_col).child(seg));
                         }
                     }
                     row = row.child(inner);
@@ -591,6 +617,16 @@ impl Search {
                     let tip = format!("{}:{}", h.path, h.line + 1);
                     let th_tip = th.clone();
                     row = row.tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th_tip.clone(), cx));
+                    if group_end {
+                        // Strong separator closing a file block.
+                        let bc = th.border_strong;
+                        row = row.child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).h(px(1.)).bg(bc));
+                    } else if rows.get(start + n + 1).is_some_and(|&(_, j)| results[j].block != results[i].block) {
+                        // Separator between context blocks only: lines of one
+                        // match's surrounding context stay visually connected.
+                        let bc = crate::theme::mul_alpha(th.border, 0.8);
+                        row = row.child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).h(px(1.)).bg(bc));
+                    }
                     items.push(row);
                 }
             }
@@ -602,16 +638,18 @@ impl Search {
 
         let mut seen = HashSet::new();
         let nfiles = self.results.iter().filter(|h| seen.insert(h.path.clone())).count();
-        let status = if self.running.is_some() {
-            "Searching…".to_string()
+        // Count matched lines, not the context lines around them.
+        let nmatches = self.results.iter().filter(|h| !h.spans.is_empty()).count();
+        let (status, status_col) = if self.running.is_some() {
+            ("Searching…".to_string(), th_after.faint)
         } else if let Some(e) = &self.error {
-            e.clone()
+            (e.clone(), th_after.red)
         } else if self.query_owned.is_empty() {
-            String::new()
+            (String::new(), th_after.faint)
         } else if self.results.is_empty() {
-            "No results found.".into()
+            ("No results found.".to_string(), th_after.faint)
         } else {
-            format!("{}{} results in {} files", self.results.len(), if self.truncated { "+" } else { "" }, nfiles)
+            (format!("{}{} matches in {} files", nmatches, if self.truncated { "+" } else { "" }, nfiles), th_after.faint)
         };
 
         let app_s = app.clone();
@@ -620,17 +658,20 @@ impl Search {
             (icons::WHOLE_WORD, "Match Whole Word", self.word),
             (icons::REGEX, "Use Regular Expression", self.regex),
         ];
-        let mut head = div().flex().items_center().gap(px(4.)).px(px(12.)).pt(px(8.)).pb(px(2.));
+        // Toolbar: query input + option toggles on the left, status/count on the
+        // right. The input is width-capped so it doesn't stretch across the pane.
+        let mut head = div().flex().items_center().gap(px(6.)).px(px(14.)).pt(px(10.)).pb(px(8.)).flex_none();
         head = head.child(
             div()
                 .flex_1()
                 .min_w_0()
+                .max_w(px(520.))
                 .overflow_hidden()
-                .h(px(24.))
+                .h(px(28.))
                 .flex()
                 .items_center()
-                .px(px(6.))
-                .rounded(px(4.))
+                .px(px(8.))
+                .rounded(px(6.))
                 .bg(th_after.input)
                 .border_1()
                 .border_color(th_after.border)
@@ -645,15 +686,15 @@ impl Search {
             head = head.child(
                 div()
                     .id(("search-toggle", idx))
-                    .w(px(22.))
-                    .h(px(22.))
+                    .w(px(26.))
+                    .h(px(26.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.))
+                    .rounded(px(5.))
                     .when(on, |this| this.border_1().border_color(th2.accent).bg(crate::theme::mul_alpha(th2.accent, 0.25)))
-                    .child(icons::icon_el(*g, 15.0, if on { th_after.text } else { th_after.dim }))
+                    .child(icons::icon_el(*g, 16.0, if on { th_after.text } else { th_after.dim }))
                     .on_click(move |_, _, cx| {
                         let _ = t.update(cx, |a, cx| {
                             match idx {
@@ -668,13 +709,25 @@ impl Search {
                     .tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th2.clone(), cx)),
             );
         }
-
-        let mut col = div().flex().flex_col().size_full().child(head);
         if !status.is_empty() {
-            col = col.child(div().px(px(14.)).pt(px(4.)).text_size(px(12.)).text_color(th_after.faint).child(status));
+            head = head.child(div().ml_auto().flex_none().pl(px(8.)).text_size(px(12.)).text_color(status_col).child(status));
         }
-        col = col.child(div().h(px(4.)).flex_none());
-        col.child(list).into_any_element()
+
+        // Empty states: a centered hint instead of a stretched-out empty list.
+        let empty_msg = if self.query_owned.is_empty() {
+            Some("Type at least two characters to search the project.")
+        } else if self.error.is_none() && self.running.is_none() && self.results.is_empty() {
+            Some("No results found.")
+        } else {
+            None
+        };
+        let mut col = div().flex().flex_col().size_full().child(head);
+        if let Some(msg) = empty_msg {
+            col = col.child(div().flex_1().min_h_0().flex().items_center().justify_center().text_size(px(13.)).text_color(th_after.faint).child(msg));
+        } else {
+            col = col.child(list);
+        }
+        col.into_any_element()
     }
 
     pub fn toggle_collapsed(&mut self, path: Arc<str>) {

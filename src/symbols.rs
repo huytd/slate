@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
+use std::{fs, io::Read};
 
 use regex::Regex;
 
@@ -587,7 +588,9 @@ pub fn find_definitions(root: &Path, name: &str, from_file: Option<&str>) -> Res
     Ok(rank(found, from_file))
 }
 
-/// One text-search hit from `rg`.
+/// One text-search hit from `rg`. Lines with context around a match are
+/// included too: those have empty `spans` (a match line always has at least
+/// one span), and `col` is 0.
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub path: Arc<str>,
@@ -596,7 +599,13 @@ pub struct Hit {
     pub text: String,
     /// Char ranges of the match within `text`.
     pub spans: Vec<(usize, usize)>,
+    /// Index of the context block this line belongs to (per file). Lines of
+    /// one match's ±context share a block; the UI separates blocks visually.
+    pub block: u32,
 }
+
+/// Context lines shown above and below each match.
+pub const SEARCH_CONTEXT: u32 = 2;
 
 pub struct SearchOpts {
     pub regex: bool,
@@ -619,9 +628,11 @@ pub fn search(root: &Path, query: &str, o: &SearchOpts, limit: usize) -> Result<
     let out = cmd.output().map_err(|e| format!("couldn't run ripgrep: {e}"))?;
     let mut hits = vec![];
     let mut paths: HashMap<String, Arc<str>> = HashMap::new();
+    let mut truncated = false;
     for line in out.stdout.split(|&b| b == b'\n') {
         if hits.len() >= limit {
-            return Ok((hits, true));
+            truncated = true;
+            break;
         }
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
         if v["type"] != "match" {
@@ -638,9 +649,66 @@ pub fn search(root: &Path, query: &str, o: &SearchOpts, limit: usize) -> Result<
             .map(|a| a.iter().map(|m| (to_char(m["start"].as_u64().unwrap_or(0)), to_char(m["end"].as_u64().unwrap_or(0)))).collect())
             .unwrap_or_default();
         let col = spans.first().map(|s| s.0 as u32).unwrap_or(0);
-        hits.push(Hit { path, line: lineno - 1, col, text, spans });
+        // block is assigned by expand_context; placeholder here.
+        hits.push(Hit { path, line: lineno - 1, col, text, spans, block: 0 });
     }
-    Ok((hits, false))
+    Ok((expand_context(root, hits), truncated))
+}
+
+/// Insert SEARCH_CONTEXT lines of context around each match, merging overlapping
+/// (or touching) ranges so a line is shown only once. Match lines keep their
+/// spans; context lines have none. Files that can't be read fall back to the
+/// bare match lines.
+fn expand_context(root: &Path, hits: Vec<Hit>) -> Vec<Hit> {
+    // Group per file, preserving first-seen order.
+    let mut files: Vec<(Arc<str>, Vec<Hit>)> = vec![];
+    let mut idx: HashMap<Arc<str>, usize> = HashMap::new();
+    for h in hits {
+        match idx.get(&h.path) {
+            Some(&i) => files[i].1.push(h),
+            None => {
+                idx.insert(h.path.clone(), files.len());
+                files.push((h.path.clone(), vec![h]));
+            }
+        }
+    }
+    let mut out = vec![];
+    for (path, mut mhs) in files {
+        mhs.sort_by_key(|h| h.line);
+        let mut blocks: Vec<(u32, u32)> = vec![]; // inclusive ranges
+        for h in &mhs {
+            let (s, e) = (h.line.saturating_sub(SEARCH_CONTEXT), h.line + SEARCH_CONTEXT);
+            match blocks.last_mut() {
+                Some(last) if s <= last.1.saturating_add(1) => last.1 = last.1.max(e),
+                _ => blocks.push((s, e)),
+            }
+        }
+        let lines: Vec<String> = fs::File::open(root.join(&*path))
+            .and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s)?;
+                Ok(s)
+            })
+            .map(|s| s.lines().map(|l| l.trim_end().to_string()).collect())
+            .unwrap_or_default();
+        for (b, (s, e)) in blocks.iter().enumerate() {
+            for ln in *s..=*e {
+                let matched: Vec<&Hit> = mhs.iter().filter(|h| h.line == ln).collect();
+                let text = match lines.get(ln as usize) {
+                    Some(t) => t.clone(),
+                    None => match matched.first() {
+                        Some(h) => h.text.clone(),
+                        None => continue,
+                    },
+                };
+                let mut spans: Vec<(usize, usize)> = matched.iter().flat_map(|h| h.spans.iter().cloned()).collect();
+                spans.sort();
+                let col = matched.iter().map(|h| h.col).min().unwrap_or(0);
+                out.push(Hit { path: path.clone(), line: ln, col, text, spans, block: b as u32 });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ pub enum Tab {
     Welcome,
     Editor(PathBuf),
     Review,
+    SearchResults,
     Terminal(u32),
 }
 
@@ -45,7 +46,6 @@ enum LastFocus {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Explorer,
-    Search,
     Scm,
     Outline,
 }
@@ -1127,7 +1127,7 @@ impl AppView {
     fn fallback_global_search(&mut self, word: &str, cx: &mut Context<Self>) {
         self.set_status(format!("No definition found for ‘{word}’ — showing global search results"));
         self.search.run_global(word, cx);
-        self.show_view(View::Search);
+        self.open_search_tab(cx);
         self.search.focus_pending = true;
     }
 
@@ -1136,7 +1136,7 @@ impl AppView {
         // input on the next pump, which would clobber a programmatic run.
         self.search.set_query(word, cx);
         self.search.run(word, true);
-        self.show_view(View::Search);
+        self.open_search_tab(cx);
         self.search.focus_pending = true;
     }
 
@@ -1544,7 +1544,17 @@ impl AppView {
             self.search.set_query(&s, cx);
         }
         self.search.focus_pending = true;
-        self.show_view(View::Search);
+        self.open_search_tab(cx);
+        cx.notify();
+    }
+
+    /// Global search lives in its own editor tab (a Sublime-style Find
+    /// Results buffer) rather than the navigator sidebar.
+    fn open_search_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.focus_tab(&Tab::SearchResults) {
+            let leaf = self.editor_leaf();
+            self.add_tab_near(Tab::SearchResults, leaf);
+        }
         cx.notify();
     }
 
@@ -2067,6 +2077,7 @@ impl AppView {
                 let t = self.review.title();
                 (Some((icons::DIFF, th.git_modified, 14.0)), ellipsize(t.trim_start_matches("Δ "), 30), col, false, Some(("  diff".into(), th.faint)), false)
             }
+            Tab::SearchResults => (Some((icons::SEARCH, th.accent, 14.0)), "Search Results".into(), col, false, None, false),
             Tab::Editor(p) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let dirty = self.docs.get(p).is_some_and(|e| e.read(cx).doc.dirty());
@@ -2371,6 +2382,7 @@ impl AppView {
                             Tab::Editor(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                             Tab::Terminal(_) => drag_label.clone(),
                             Tab::Review => "Review".into(),
+                            Tab::SearchResults => "Search Results".into(),
                             Tab::Welcome => "Welcome".into(),
                         },
                         position,
@@ -2409,7 +2421,6 @@ impl AppView {
                 View::Explorer => "Files",
                 View::Scm => "Changes",
                 View::Outline => "Outline",
-                View::Search => "Search",
             };
             let e = entity.clone();
             let th2 = th.clone();
@@ -2599,6 +2610,7 @@ impl AppView {
                     .into_any_element(),
             },
             Tab::Review => self.review_pane(window, cx),
+            Tab::SearchResults => self.search.element(&th, &cx.entity(), cx),
             Tab::Welcome => self.welcome_element(window, cx),
         }
     }
@@ -3039,11 +3051,10 @@ impl AppView {
     /// navigator (⌘B or the title-row pill brings it back).
     fn nav_rail(&mut self, th: &Theme, entity: &Entity<AppView>) -> AnyElement {
         let n_changes = self.review.repo.as_ref().map(|r| r.entries.len()).unwrap_or(0);
-        let items: [(View, char, String); 4] = [
+        let items: [(View, char, String); 3] = [
             (View::Explorer, icons::FILES, format!("Files ({})", key_label("⌘⇧E"))),
             (View::Scm, icons::SOURCE_CONTROL, format!("Changes ({})", key_label("⌘⇧G"))),
             (View::Outline, icons::LIST_TREE, "Outline — symbols in this file".into()),
-            (View::Search, icons::SEARCH, format!("Find in Files ({})", key_label("⌘⇧F"))),
         ];
         let left = self.settings.nav_left;
         let mut rail = div()
@@ -3111,6 +3122,31 @@ impl AppView {
                         .child(b),
                 );
             }
+            rail = rail.child(wrap);
+        }
+        // Search is not a sidebar view anymore: its results live in an editor
+        // tab (Sublime-style Find Results buffer). The button opens/focuses it.
+        {
+            let on = self.layout.leaf_of_tab(&Tab::SearchResults).is_some();
+            let e = entity.clone();
+            let mut wrap = div()
+                .relative()
+                .w(px(32.))
+                .h(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center();
+            if on {
+                let mut bar = div().absolute().top(px(8.)).w(px(3.)).h(px(16.)).rounded_full().bg(th.accent);
+                bar = if left { bar.left(px(-4.)) } else { bar.right(px(-4.)) };
+                wrap = wrap.child(bar);
+            }
+            wrap = wrap.child(
+                icons::icon_button("nav-search", icons::SEARCH, &format!("Find in Files ({})", key_label("⌘⇧F")), th, 32.0, 17.0, on).on_click(move |_, _, cx| {
+                    let _ = e.update(cx, |a, cx| a.open_search_tab(cx));
+                }),
+            );
             rail = rail.child(wrap);
         }
         rail = rail.child(div().flex_1());
@@ -3302,11 +3338,6 @@ impl AppView {
                 let path = self.active_doc.clone();
                 let cur = self.active_doc.as_ref().map(|_| self.cached_sym_line);
                 col = col.child(self.outline.element(&th, &syms, cur, path, &entity));
-                col.into_any_element()
-            }
-            View::Search => {
-                let mut col = div().flex_1().min_h_0().flex().flex_col().pt(px(6.));
-                col = col.child(self.search.element(&th, &entity, cx));
                 col.into_any_element()
             }
             View::Scm => self.review.list_element(&th, &entity, cx),
