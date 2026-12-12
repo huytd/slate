@@ -1784,8 +1784,21 @@ impl Element for TermElement {
         for (ry, row) in frame.rows.iter().enumerate() {
             let mut cells: Vec<RowCell> = Vec::with_capacity(row.len());
             for cell in row {
-                let mut fg = if cell.fg_is_default { default_fg } else { resolve_pal(cell.fg_pal, cell.fg, cell.attrs.bold) };
-                let mut bg = if cell.bg_is_default { default_bg } else { resolve_pal(cell.bg_pal, cell.bg, false) };
+                // Inverse cells swap fg/bg at extraction, so their "default"
+                // flags refer to the opposite default color. Mapping both to
+                // default_fg/default_bg would un-invert them (invisible on
+                // apps like pi that draw their cursor as an inverted space).
+                let inv = cell.attrs.inverse;
+                let mut fg = if cell.fg_is_default {
+                    if inv { default_bg } else { default_fg }
+                } else {
+                    resolve_pal(cell.fg_pal, cell.fg, cell.attrs.bold)
+                };
+                let mut bg = if cell.bg_is_default {
+                    if inv { default_fg } else { default_bg }
+                } else {
+                    resolve_pal(cell.bg_pal, cell.bg, false)
+                };
                 if cell.attrs.dim {
                     fg = mul_alpha(fg, 0.66);
                 }
