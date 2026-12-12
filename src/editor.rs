@@ -642,14 +642,20 @@ impl Focusable for EditorView {
 // ── IME ─────────────────────────────────────────────────────────────────────────
 
 fn char_to_byte(doc: &Doc, ch: usize) -> usize {
-    let ch = ch.min(doc.rope.len_chars());
-    doc.rope.slice(..ch).chars().map(|c| c.len_utf8()).sum()
+    doc.rope.char_to_byte(ch.min(doc.rope.len_chars()))
 }
 
 fn byte_to_char(doc: &Doc, byte: usize) -> usize {
     let text = doc.rope.to_string();
     let byte = byte.min(text.len());
-    let byte = text[..byte].char_indices().last().map(|(i, _)| i).unwrap_or(0).min(byte);
+    // Round down to the enclosing char boundary — but a byte already on a
+    // boundary must stay put. Rounding it back one char made every insert land
+    // one character behind the caret.
+    let byte = if text.is_char_boundary(byte) {
+        byte
+    } else {
+        text[..byte].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+    };
     text[..byte].chars().count()
 }
 
@@ -669,15 +675,18 @@ impl EntityInputHandler for EditorView {
     }
 
     fn selected_text_range(&mut self, _ignore: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
-        let text_len = to_utf16_offset(&self.doc.rope.to_string(), usize::MAX);
-        let _ = text_len;
-        let cursor_byte = char_to_byte(&self.doc, self.doc.cursor);
-        let u16_cursor = {
-            let text = self.doc.rope.to_string();
-            to_utf16_offset(&text, cursor_byte)
+        let text = self.doc.rope.to_string();
+        // Report the whole selection (collapsed to the cursor when there is
+        // none), so platform text input replaces exactly what the user sees.
+        let range = match self.doc.selection() {
+            Some((a, b)) => to_utf16_offset(&text, char_to_byte(&self.doc, a))..to_utf16_offset(&text, char_to_byte(&self.doc, b)),
+            None => {
+                let u = to_utf16_offset(&text, char_to_byte(&self.doc, self.doc.cursor));
+                u..u
+            }
         };
         let reversed = self.doc.anchor.is_some_and(|a| a > self.doc.cursor);
-        Some(UTF16Selection { range: u16_cursor..u16_cursor, reversed })
+        Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
