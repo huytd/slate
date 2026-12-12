@@ -46,6 +46,10 @@ pub struct Review {
     /// the diff pane.
     cache: HashMap<String, (u64, Arc<FileDiff>)>,
     pending: HashSet<String>,
+    /// Session-wide monotonic generation counter. Each new Repo gets the next
+    /// value, so every Repo instance — not just the first one — invalidates
+    /// in-flight diffs and stale cache entries.
+    genc: u64,
     markers: HashMap<String, Arc<HashMap<usize, Marker>>>,
     viewed: HashMap<String, String>,
     tx: Sender<Msg>,
@@ -169,6 +173,7 @@ impl Review {
             refreshing: false,
             cache: HashMap::new(),
             pending: HashSet::new(),
+            genc: 0,
             markers: HashMap::new(),
             viewed: HashMap::new(),
             tx,
@@ -245,7 +250,12 @@ impl Review {
         while let Ok(m) = self.rx.try_recv() {
             any = true;
             match m {
-                Msg::Repo(Ok(repo)) => {
+                Msg::Repo(Ok(mut repo)) => {
+                    // Stamp with a session-wide generation: Repo::open always
+                    // restarts its own counter at 1, which would make every
+                    // repo look identical and defeat the staleness checks.
+                    self.genc += 1;
+                    repo.generation = self.genc;
                     let keep = self.current.and_then(|i| self.repo.as_ref().map(|r| r.entries[i].path.clone()));
                     self.viewed = repo.load_viewed();
                     self.current = keep.and_then(|p| repo.entries.iter().position(|e| e.path == p));
