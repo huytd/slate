@@ -4670,6 +4670,34 @@ impl Render for AppView {
             root_el = root_el.on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), move |_, _, cx| {
                 let _ = e.update(cx, |a, cx| a.go_history(false, cx));
             });
+            // Dragging the exposed frame gradient (the gutters, bottom strip
+            // and any other area not covered by a card) moves the window, just
+            // like the tab bar does. Child handlers bubble up here, so we only
+            // start a move when the press landed outside every leaf/split card
+            // and outside the navigator column — clicks inside panes, the nav,
+            // the palette, etc. are left alone.
+            let e = entity.clone();
+            root_el = root_el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                let pos = ev.position;
+                let (nav_visible, nav_left, nav_w) = {
+                    let a = e.read(cx);
+                    (a.nav_visible, a.settings.nav_left, a.nav_width)
+                };
+                let x = f32::from(pos.x);
+                let w = f32::from(window.bounds().size.width);
+                let in_nav = nav_visible && if nav_left { x < nav_w } else { x > w - nav_w };
+                if in_nav {
+                    return;
+                }
+                let over_card = {
+                    let a = e.read(cx);
+                    a.leaf_bounds.values().any(|b| b.contains(&pos))
+                        || a.split_bounds.values().any(|b| b.contains(&pos))
+                };
+                if !over_card {
+                    window.start_window_move();
+                }
+            });
             let e = entity.clone();
             root_el = root_el.on_mouse_move(move |ev, window, cx| {
                 let _ = e.update(cx, |a, cx| a.root_mouse_move(ev, window, cx));
