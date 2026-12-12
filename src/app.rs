@@ -3254,16 +3254,18 @@ impl AppView {
                 wrap = wrap.child(bar);
             }
             wrap = wrap.child(
-                icons::icon_button(format!("nav-seg-{}", v as u8), icon, &tip, th, 32.0, 17.0, on).on_click(move |_, _, cx| {
-                    let _ = e.update(cx, |a, cx| {
-                        if a.view == v {
-                            a.nav_visible = false;
-                        } else {
-                            a.view = v;
-                        }
-                        cx.notify();
-                    });
-                }),
+                icons::icon_button(format!("nav-seg-{}", v as u8), icon, &tip, th, 32.0, 17.0, on)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| {
+                            if a.view == v {
+                                a.nav_visible = false;
+                            } else {
+                                a.view = v;
+                            }
+                            cx.notify();
+                        });
+                    }),
             );
             if let Some(b) = badge {
                 wrap = wrap.child(
@@ -3304,9 +3306,11 @@ impl AppView {
                 wrap = wrap.child(bar);
             }
             wrap = wrap.child(
-                icons::icon_button("nav-search", icons::SEARCH, &format!("Find in Files ({})", key_label("⌘⇧F")), th, 32.0, 17.0, on).on_click(move |_, _, cx| {
-                    let _ = e.update(cx, |a, cx| a.open_search_tab(cx));
-                }),
+                icons::icon_button("nav-search", icons::SEARCH, &format!("Find in Files ({})", key_label("⌘⇧F")), th, 32.0, 17.0, on)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| a.open_search_tab(cx));
+                    }),
             );
             rail = rail.child(wrap);
         }
@@ -3316,6 +3320,7 @@ impl AppView {
             let e = entity.clone();
             rail = rail.child(
                 icons::icon_button("rail-term", icons::TERMINAL, &format!("Toggle Terminal Panel ({})", key_label("⌘J")), th, 32.0, 17.0, panel_on)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| a.toggle_panel(cx));
                     }),
@@ -3329,9 +3334,11 @@ impl AppView {
                 (icons::LAYOUT_SIDEBAR_LEFT, "Dock Navigator Left")
             };
             rail = rail.child(
-                icons::icon_button("rail-dock", icon, tip, th, 32.0, 17.0, false).on_click(move |_, _, cx| {
-                    let _ = e.update(cx, |a, cx| a.set_nav_side(!left, cx));
-                }),
+                icons::icon_button("rail-dock", icon, tip, th, 32.0, 17.0, false)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = e.update(cx, |a, cx| a.set_nav_side(!left, cx));
+                    }),
             );
         }
         {
@@ -4685,9 +4692,22 @@ impl Render for AppView {
                 };
                 let x = f32::from(pos.x);
                 let w = f32::from(window.bounds().size.width);
-                let in_nav = nav_visible && if nav_left { x < nav_w } else { x > w - nav_w };
-                if in_nav {
-                    return;
+                if nav_visible {
+                    let nav_edge = if nav_left { nav_w } else { w - nav_w };
+                    let in_nav = if nav_left { x < nav_edge } else { x > nav_edge };
+                    // The icon rail sits on the frame gradient, so drags there
+                    // move the window too (the buttons stop propagation
+                    // themselves); only the panel card stays excluded.
+                    let rail_x = if nav_left { GAP } else { nav_edge - GAP - NAV_RAIL_W };
+                    let in_rail = x >= rail_x && x <= rail_x + NAV_RAIL_W;
+                    // Docked left, the nav panel is pushed down below the tab
+                    // bar row, so the gradient band above it (where the traffic
+                    // lights sit) is frame, not card — drags there move the
+                    // window as well.
+                    let top_band = nav_left && MAC && pos.y < px(TAB_BAR_H);
+                    if in_nav && !in_rail && !top_band {
+                        return;
+                    }
                 }
                 let over_card = {
                     let a = e.read(cx);
