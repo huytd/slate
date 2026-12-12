@@ -8,7 +8,7 @@ use std::path::Path;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::git::{DIFF_ARGS, FileEntry, git};
+use crate::git::{DIFF_ARGS, FileEntry, GitError, Result, git};
 use crate::syntax::{LineToks, Syntax};
 
 const FULL_CONTEXT: &str = "-U1000000000";
@@ -104,6 +104,95 @@ pub fn load(top: &Path, mb: &str, e: &FileEntry, hl: &Syntax) -> FileDiff {
     }
     finish(&mut fd, &e.path, hl);
     fd
+}
+
+/// A change block from the raw diff: where it lands on the new side, and its base-side text.
+struct RawChange {
+    /// 1-based line number in the working file where the block's new-side lines begin.
+    new_start: usize,
+    /// Number of new-side lines (context + additions) inside the block.
+    new_count: usize,
+    old: Vec<String>,
+}
+
+/// Split a unified diff into contiguous change blocks, mirroring how `finish()` derives
+/// `FileDiff::hunks` from the parsed lines (same diff args → same block boundaries).
+fn raw_changes(out: &str) -> Vec<RawChange> {
+    let mut changes = vec![];
+    let (mut in_hunk, mut n) = (false, 0u32);
+    let mut cur: Option<RawChange> = None;
+    let mut in_block = false;
+    for raw in out.split('\n') {
+        if let Some((_, b)) = parse_hunk_header(raw) {
+            (n, in_hunk, in_block) = (b, true, false);
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let Some(&c) = raw.as_bytes().first() else { continue };
+        match c {
+            b' ' => {
+                if let Some(ch) = cur.take() {
+                    changes.push(ch);
+                }
+                in_block = false;
+                n += 1;
+            }
+            b'-' => {
+                if !in_block {
+                    cur = Some(RawChange { new_start: n as usize, new_count: 0, old: vec![] });
+                    in_block = true;
+                }
+                cur.as_mut().unwrap().old.push(raw[1..].to_string());
+            }
+            b'+' => {
+                if !in_block {
+                    cur = Some(RawChange { new_start: n as usize, new_count: 0, old: vec![] });
+                    in_block = true;
+                }
+                cur.as_mut().unwrap().new_count += 1;
+                n += 1;
+            }
+            _ => {} // "\ No newline at end of file"
+        }
+    }
+    if let Some(ch) = cur {
+        changes.push(ch);
+    }
+    changes
+}
+
+/// Revert one change block (index into `FileDiff::hunks`) back to the base version:
+/// the block's new-side lines in the working file are replaced with its base-side lines.
+pub fn revert_hunk(top: &Path, mb: &str, e: &FileEntry, k: usize) -> Result<()> {
+    let mut args: Vec<std::ffi::OsString> = DIFF_ARGS.iter().map(Into::into).collect();
+    args.extend(["--diff-algorithm=histogram".into(), FULL_CONTEXT.into(), mb.into(), "--".into()]);
+    args.push(e.raw.clone());
+    let out = git(top, &args)?;
+    let changes = raw_changes(&String::from_utf8_lossy(&out));
+    let Some(ch) = changes.get(k) else {
+        return Err(GitError(format!("no such change: {k}")));
+    };
+    let path = top.join(&e.raw);
+    let text = fs::read_to_string(&path).map_err(|err| GitError(format!("couldn't read {}: {err}", e.path)))?;
+    let trailing_nl = text.ends_with('\n');
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if trailing_nl {
+        lines.pop();
+    }
+    let start = ch.new_start.saturating_sub(1).min(lines.len());
+    let end = (start + ch.new_count).min(lines.len());
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() - (end - start) + ch.old.len());
+    out_lines.extend(lines[..start].iter().map(|s| s.to_string()));
+    out_lines.extend(ch.old.iter().cloned());
+    out_lines.extend(lines[end..].iter().map(|s| s.to_string()));
+    let mut data = out_lines.join("\n");
+    if trailing_nl && !out_lines.is_empty() {
+        data.push('\n');
+    }
+    fs::write(&path, data).map_err(|err| GitError(format!("couldn't write {}: {err}", e.path)))?;
+    Ok(())
 }
 
 /// Expand tabs and make control characters visible so they can't corrupt the terminal.
@@ -323,5 +412,50 @@ mod tests {
     fn clean_expands_tabs_and_controls() {
         assert_eq!(clean("a\tb\r"), "a   b");
         assert_eq!(clean("\x1b[31m"), "\u{241b}[31m");
+    }
+
+    #[test]
+    fn splits_raw_change_blocks() {
+        let out = "@@ -1,7 +1,7 @@\n a\n-b\n+B\n c\n-d\n+E\n f\n";
+        let ch = raw_changes(out);
+        assert_eq!(ch.len(), 2);
+        assert_eq!((ch[0].new_start, ch[0].new_count), (2, 1));
+        assert_eq!(ch[0].old, vec!["b"]);
+        assert_eq!((ch[1].new_start, ch[1].new_count), (4, 1));
+        assert_eq!(ch[1].old, vec!["d"]);
+    }
+
+    #[test]
+    fn revert_hunk_only_touches_the_selected_change() {
+        let dir = std::env::temp_dir().join(format!("slate-revert-hunk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| {
+            let o = std::process::Command::new("git").args(args).current_dir(&dir).output().expect("git failed");
+            assert!(o.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@t"]);
+        g(&["config", "user.name", "t"]);
+        fs::write(dir.join("f.txt"), "a\nb\nc\nx\nd\ne\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        // two uncommitted changes: b→B and d→D
+        fs::write(dir.join("f.txt"), "a\nB\nc\nx\nD\ne\n").unwrap();
+        let e = crate::git::FileEntry {
+            path: "f.txt".into(),
+            raw: "f.txt".into(),
+            old_path: None,
+            old_raw: None,
+            status: 'M',
+            added: 2,
+            deleted: 2,
+            binary: false,
+        };
+        revert_hunk(&dir, "HEAD", &e, 1).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "a\nB\nc\nx\nd\ne\n");
+        revert_hunk(&dir, "HEAD", &e, 0).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "a\nb\nc\nx\nd\ne\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -64,6 +64,11 @@ fn os(b: &[u8]) -> OsString {
     String::from_utf8_lossy(b).into_owned().into()
 }
 
+/// &str as &OsStr, for building homogeneous git argument lists.
+fn s(x: &str) -> &OsStr {
+    OsStr::new(x)
+}
+
 #[derive(Clone, Debug)]
 pub struct FileEntry {
     /// Display path (lossy UTF-8).
@@ -233,6 +238,25 @@ impl Repo {
             entries.push(e);
         }
         Ok(entries)
+    }
+
+    /// Revert a changed file back to its base version: files that are new relative to
+    /// the base (untracked, added, copied, or the new side of a rename) are removed;
+    /// everything else is restored from the base ref.
+    pub fn revert_file(&self, e: &FileEntry) -> Result<()> {
+        if e.untracked() {
+            return fs::remove_file(self.top.join(&e.raw))
+                .map_err(|err| GitError(format!("couldn't remove {}: {err}", e.path)));
+        }
+        if matches!(e.status, 'A' | 'C') || e.old_raw.is_some() {
+            // New content: removing it is the revert; for a rename, put the old path back.
+            git(&self.top, &[s("rm"), s("-f"), s("--quiet"), s("--"), e.raw.as_os_str()])?;
+            if let Some(old) = &e.old_raw {
+                git(&self.top, &[s("checkout"), s(&self.mb), s("--"), old.as_os_str()])?;
+            }
+            return Ok(());
+        }
+        git(&self.top, &[s("checkout"), s(&self.mb), s("--"), e.raw.as_os_str()]).map(|_| ())
     }
 
     // ── viewed marks: .git/git-review/viewed.json → { branch: { path: stamp } } ──

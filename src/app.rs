@@ -17,6 +17,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use crate::doc::Doc;
+use crate::diff;
 use crate::editor::{EditorCtx, EditorEvent, EditorView, MAC, editor_element};
 use crate::icons::{self, icon_el};
 use crate::input::InputEvent;
@@ -430,6 +431,8 @@ enum MenuAction {
     OpenDiff(usize),
     OpenInEditor { rel: String, line: usize },
     ToggleViewed(usize),
+    RevertFile(usize),
+    RevertHunk(usize, usize),
 }
 
 struct DragSplit {
@@ -1890,9 +1893,48 @@ impl AppView {
             ("Open Changes".into(), MenuAction::OpenDiff(i)),
             ("Open File".into(), MenuAction::OpenInEditor { rel: rel.clone(), line: 0 }),
             (if seen { "Mark as Not Viewed".into() } else { "Mark as Viewed".into() }, MenuAction::ToggleViewed(i)),
+            ("—".into(), MenuAction::HidePanel),
+            ("Revert File".into(), MenuAction::RevertFile(i)),
         ];
         let _ = rel;
         self.open_menu(pos, items, None, cx);
+    }
+
+    /// Right-click in the diff view: revert the change under the cursor, or the whole file.
+    fn review_hunk_menu_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(cur) = self.review.current else { return };
+        let Some(bounds) = self.review.last_bounds else { return };
+        let Some(fd) = self.review.current_fd() else { return };
+        let line_h = self.review.last_line_h.max(1.0);
+        let row = self.review.last_first + ((f32::from(pos.y - bounds.top()) / line_h).floor().max(0.0)) as usize;
+        let hunk = (0..fd.hunks.len()).find(|&k| row >= fd.hunks[k] && row <= fd.hunk_ends[k]);
+        let mut items = vec![];
+        if let Some(k) = hunk {
+            items.push(("Revert This Change".into(), MenuAction::RevertHunk(cur, k)));
+            items.push(("—".into(), MenuAction::HidePanel));
+        }
+        items.push(("Revert File".into(), MenuAction::RevertFile(cur)));
+        self.open_menu(pos, items, None, cx);
+    }
+
+    /// Revert a changed file (or one of its changes) back to the base version.
+    fn revert_entry(&mut self, idx: usize, hunk: Option<usize>, cx: &mut Context<Self>) {
+        let Some(repo) = self.review.repo.clone() else { return };
+        let Some(e) = repo.entries.get(idx) else { return };
+        // A partial revert only makes sense for an existing file with base content;
+        // anything else falls back to reverting the whole file.
+        let res = match hunk {
+            Some(k) if matches!(e.status, 'M' | 'T') && !e.binary => diff::revert_hunk(&repo.top, &repo.mb, e, k),
+            _ => repo.revert_file(e),
+        };
+        match res {
+            Ok(()) => {
+                self.set_status(format!("Reverted {}", e.path));
+                self.review.refresh();
+            }
+            Err(err) => self.set_status(format!("Revert failed: {err}")),
+        }
+        cx.notify();
     }
 
     fn apply_menu(&mut self, action: MenuAction, cx: &mut Context<Self>) {
@@ -1966,6 +2008,8 @@ impl AppView {
             MenuAction::OpenDiff(i) => self.apply_review_action(ReviewAction::OpenDiff(i), cx),
             MenuAction::OpenInEditor { rel, line } => self.apply_review_action(ReviewAction::OpenInEditor { rel, line }, cx),
             MenuAction::ToggleViewed(i) => self.review.toggle_viewed(i),
+            MenuAction::RevertFile(i) => self.revert_entry(i, None, cx),
+            MenuAction::RevertHunk(i, k) => self.revert_entry(i, Some(k), cx),
         }
         cx.notify();
     }
@@ -2863,6 +2907,7 @@ impl AppView {
         let e_keys = entity.clone();
         let e_wheel = entity.clone();
         let e_dbl = entity.clone();
+        let e_menu = entity.clone();
         let mut wrap = div()
             .relative()
             .flex_grow(1.)
@@ -2884,6 +2929,9 @@ impl AppView {
                     cx.notify();
                 });
                 let _ = e_dbl;
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, _window, cx| {
+                let _ = e_menu.update(cx, |a, cx| a.review_hunk_menu_at(ev.position, cx));
             })
             .on_scroll(move |ev, _window, cx| {
                 let _ = e_wheel.update(cx, |a, cx| {
