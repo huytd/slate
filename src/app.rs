@@ -37,6 +37,20 @@ pub enum Tab {
     Terminal(u32),
 }
 
+/// True for the pseudo-paths backing unnamed (never-saved) editor tabs
+/// created with Cmd+T (`untitled`, `untitled-2`, …). Such tabs survive a
+/// layout restore even though no file exists on disk yet.
+fn is_untitled_path(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+    if name == "untitled" {
+        return true;
+    }
+    match name.strip_prefix("untitled-") {
+        Some(s) => !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum LastFocus {
     Editor(PathBuf),
@@ -83,7 +97,7 @@ struct Loc {
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("Go to File", "⌘P"),
-    ("Go to Symbol in Workspace", "⌘T"),
+    ("Go to Symbol in Workspace", "⌘⇧R"),
     ("Go to Symbol in Editor", "⌘R"),
     ("Go to Line", "⌃G"),
     ("Go to Definition", "F12"),
@@ -113,6 +127,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("View: Reset Zoom", "⌘0"),
     ("View: Reset Layout", ""),
     ("File: New Window", "⌘⇧N"),
+    ("File: New Untitled Tab", "⌘T"),
     ("File: Open Folder…", "⌘O"),
     ("Shell Command: Install 'slate' Command in PATH", ""),
     ("Preferences: Next Color Theme", ""),
@@ -363,8 +378,18 @@ gpui::actions!(
         AppCloseTab,
         AppOpenFolder,
         AppNewWindow,
+        AppNewEditorTab,
         AppNewTerminal,
         AppFocusTerminal,
+        AppActivateTab1,
+        AppActivateTab2,
+        AppActivateTab3,
+        AppActivateTab4,
+        AppActivateTab5,
+        AppActivateTab6,
+        AppActivateTab7,
+        AppActivateTab8,
+        AppActivateTab9,
         AppHistoryBack,
         AppHistoryFwd,
         AppQuit,
@@ -518,7 +543,7 @@ impl AppView {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(default_layout);
         layout.retain_tabs(&|t| match t {
-            Tab::Editor(p) => p.is_file(),
+            Tab::Editor(p) => p.is_file() || is_untitled_path(p),
             _ => true,
         });
         // The terminal panel is off by default: move any terminals saved in the
@@ -1189,6 +1214,73 @@ impl AppView {
         cx.notify();
     }
 
+    /// Cmd+T outside the terminal: a new editor tab with an empty, unnamed
+    /// buffer. The buffer lives behind a pseudo-path (`untitled`,
+    /// `untitled-2`, …) under the workspace root so it flows through the
+    /// same tab/doc machinery as real files; saving names it for real.
+    fn new_untitled(&mut self, cx: &mut Context<Self>) {
+        let taken = |p: &Path| p.exists() || self.docs.contains_key(p);
+        let mut n = 1usize;
+        let path = loop {
+            let name = if n == 1 { "untitled".to_string() } else { format!("untitled-{n}") };
+            let p = self.root.join(name);
+            if !taken(&p) {
+                break p;
+            }
+            n += 1;
+        };
+        self.ensure_editor(&path, cx);
+        let tab = Tab::Editor(path.clone());
+        if !self.focus_tab(&tab) {
+            match self.editor_leaf() {
+                Some(l) => self.add_tab_near(tab, Some(l)),
+                None => {
+                    let new_id = self.alloc_id();
+                    let old = std::mem::replace(&mut self.layout, Node::leaf(new_id, vec![tab.clone()]));
+                    self.layout = Node {
+                        id: self.alloc_id(),
+                        kind: NodeKind::Split { dir: Dir::Col, ratio: 0.7, a: Box::new(self.layout.clone()), b: Box::new(old) },
+                    };
+                    self.focus_tab(&tab);
+                }
+            }
+        }
+        self.active_doc = Some(path.clone());
+        self.focus_editor = Some(path);
+        cx.notify();
+    }
+
+    /// Cmd+<number>: focus the nth tab — terminal tabs when a terminal pane
+    /// holds focus, otherwise the tabs of the focused group (falling back to
+    /// the first group). Out-of-range indices are a no-op.
+    fn activate_tab_by_number(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let term_focused = self.terms.values().any(|e| e.read(cx).focus_handle.is_focused(window));
+        let leaf_id = if term_focused {
+            self.terminal_leaf()
+        } else {
+            self.focused_leaf.or_else(|| Some(self.layout.first_leaf()))
+        };
+        let Some(leaf) = leaf_id.and_then(|id| self.layout.find_leaf(id)) else { return };
+        let NodeKind::Leaf { tabs, .. } = &leaf.kind else { return };
+        let tab = if term_focused {
+            tabs.iter().filter(|t| matches!(t, Tab::Terminal(_))).nth(i).cloned()
+        } else {
+            tabs.get(i).cloned()
+        };
+        let Some(tab) = tab else { return };
+        self.focus_tab(&tab);
+        match &tab {
+            Tab::Editor(p) => {
+                self.active_doc = Some(p.clone());
+                self.focus_editor = Some(p.clone());
+            }
+            Tab::Terminal(n) => self.focus_term = Some(*n),
+            Tab::Review => self.focus_review(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn panel_visible(&self) -> bool {
         self.terminal_leaf().is_some()
     }
@@ -1390,6 +1482,7 @@ impl AppView {
                 }
             }
             "File: Save All" => self.save_all(cx),
+            "File: New Untitled Tab" => self.new_untitled(cx),
             "View: Close Editor" => {
                 if let Some(leaf) = self.focused_leaf {
                     if let Some(t) = self.layout.find_leaf(leaf).and_then(|l| l.active_tab()) {
@@ -1431,9 +1524,29 @@ impl AppView {
             cx.notify();
             return;
         }
+        // Closing a terminal tab: remember the nearest sibling terminal so
+        // focus lands there instead of bouncing back to the editor.
+        let focus_sibling = if let Tab::Terminal(n) = tab {
+            let is_other_term = |t: &Tab| matches!(t, Tab::Terminal(m) if *m != *n);
+            let mut pick: Option<Tab> = None;
+            if let Some(leaf_id) = self.layout.leaf_of_tab(tab)
+                && let Some(NodeKind::Leaf { tabs, .. }) = self.layout.find_leaf(leaf_id).map(|l| &l.kind)
+                && let Some(i) = tabs.iter().position(|t| t == tab)
+            {
+                // nearest sibling in the tab strip: first after, else first before
+                pick = tabs[i + 1..].iter().find(|t| is_other_term(t)).cloned()
+                    .or_else(|| tabs[..i].iter().rev().find(|t| is_other_term(t)).cloned());
+            }
+            pick.or_else(|| self.all_tabs().into_iter().find_map(|(_, t)| is_other_term(&t).then_some(t)))
+        } else {
+            None
+        };
         self.layout.remove_tab(tab);
         self.hidden_panel.retain(|t| t != tab);
         self.forget_tab(tab);
+        if let Some(Tab::Terminal(m)) = focus_sibling {
+            self.focus_term = Some(m);
+        }
         cx.notify();
     }
 
@@ -4133,6 +4246,15 @@ impl AppView {
             }
             AppAct::OpenFolder => self.prompt_open_folder(cx),
             AppAct::NewWindow => self.new_window(cx),
+            // Cmd+T: in the terminal area this opens a new terminal tab,
+            // anywhere else a new (empty, unnamed) editor tab.
+            AppAct::NewEditorTab => {
+                if term_focused {
+                    self.new_terminal(cx);
+                } else {
+                    self.new_untitled(cx);
+                }
+            }
             AppAct::NewTerminal => self.new_terminal(cx),
             AppAct::FocusTerminal => self.focus_terminal(cx),
             AppAct::HistoryBack => self.go_history(true, cx),
@@ -4210,6 +4332,7 @@ enum AppAct {
     CloseTab,
     OpenFolder,
     NewWindow,
+    NewEditorTab,
     NewTerminal,
     FocusTerminal,
     HistoryBack,
@@ -4460,8 +4583,28 @@ impl Render for AppView {
         app_on!(AppCloseTab, AppAct::CloseTab);
         app_on!(AppOpenFolder, AppAct::OpenFolder);
         app_on!(AppNewWindow, AppAct::NewWindow);
+        app_on!(AppNewEditorTab, AppAct::NewEditorTab);
         app_on!(AppNewTerminal, AppAct::NewTerminal);
         app_on!(AppFocusTerminal, AppAct::FocusTerminal);
+        // Cmd+<number>: switch to the nth tab (editor group or terminal panel)
+        macro_rules! tab_on {
+            ($action:ty, $i:expr) => {{
+                let e = entity.clone();
+                let i = $i;
+                root_el = root_el.on_action(move |_: &$action, window, cx| {
+                    let _ = e.update(cx, |a, cx| a.activate_tab_by_number(i, window, cx));
+                });
+            }};
+        }
+        tab_on!(AppActivateTab1, 0);
+        tab_on!(AppActivateTab2, 1);
+        tab_on!(AppActivateTab3, 2);
+        tab_on!(AppActivateTab4, 3);
+        tab_on!(AppActivateTab5, 4);
+        tab_on!(AppActivateTab6, 5);
+        tab_on!(AppActivateTab7, 6);
+        tab_on!(AppActivateTab8, 7);
+        tab_on!(AppActivateTab9, 8);
         app_on!(AppHistoryBack, AppAct::HistoryBack);
         app_on!(AppHistoryFwd, AppAct::HistoryFwd);
         app_on!(AppQuit, AppAct::Quit);
@@ -4695,8 +4838,12 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     }
     // ── app (root) context ──
     bind!(format!("{p}-p"), AppGoToFile, None);
-    bind!(format!("{p}-t"), AppGoToSymbolWs, None);
+    // Cmd+T: new editor tab (new terminal tab while the terminal is focused —
+    // the app_action handler branches on focus); symbol search moved to Cmd+R
+    // (file) and Cmd+⇧R (workspace).
+    bind!(format!("{p}-t"), AppNewEditorTab, None);
     bind!(format!("{p}-r"), AppGoToSymbolFile, None);
+    bind!(format!("{p}-shift-r"), AppGoToSymbolWs, None);
     bind!("cmd-shift-o".to_string(), AppGoToSymbolFile, None);
     bind!("ctrl-g".to_string(), AppGoToLine, None);
     bind!(format!("f12"), AppGoToDef, None);
@@ -4710,6 +4857,16 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("{p}-shift-="), AppZoomIn, None);
     bind!(format!("{p}-minus"), AppZoomOut, None);
     bind!(format!("{p}-0"), AppZoomReset, None);
+    // Cmd+<number>: switch to the corresponding tab
+    bind!(format!("{p}-1"), AppActivateTab1, None);
+    bind!(format!("{p}-2"), AppActivateTab2, None);
+    bind!(format!("{p}-3"), AppActivateTab3, None);
+    bind!(format!("{p}-4"), AppActivateTab4, None);
+    bind!(format!("{p}-5"), AppActivateTab5, None);
+    bind!(format!("{p}-6"), AppActivateTab6, None);
+    bind!(format!("{p}-7"), AppActivateTab7, None);
+    bind!(format!("{p}-8"), AppActivateTab8, None);
+    bind!(format!("{p}-9"), AppActivateTab9, None);
     bind!(format!("{p}-s"), AppSave, None);
     bind!(format!("alt-{p}-s"), AppSaveAll, None);
     bind!(format!("{p}-w"), AppCloseTab, None);
