@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AnyView, App as GpuiApp, Bounds, ClipboardItem, Context, Div, Entity, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
+    AnyElement, AnyView, AnyWindowHandle, App as GpuiApp, Bounds, ClipboardItem, Context, Div, Entity, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
     Window, canvas, div, prelude::*, px, size, uniform_list,
 };
 use serde::{Deserialize, Serialize};
@@ -460,6 +460,10 @@ pub struct AppView {
     confirm_close: Option<PathBuf>,
     confirm_quit: bool,
     allow_quit: bool,
+    /// Handle to the window this view lives in, captured on every render.
+    /// `cx.active_window()` can be stale or None (it maps to NSApp.mainWindow),
+    /// so quitting via the confirm dialog uses this instead.
+    own_window: Option<AnyWindowHandle>,
     nav_visible: bool,
     nav_width: f32,
     /// Randomised hue (degrees) of the frame gradient's origin colour,
@@ -586,6 +590,7 @@ impl AppView {
             confirm_close: None,
             confirm_quit: false,
             allow_quit: false,
+            own_window: None,
             nav_visible: true,
             nav_width: 312.0,
             frame_hue,
@@ -1487,7 +1492,7 @@ impl AppView {
         match crate::platform::open_window(path) {
             Ok(()) if self.no_folder => {
                 self.allow_quit = true;
-                close_self_window(cx);
+                close_self_window(self, cx);
             }
             Ok(()) => {}
             Err(e) => self.set_status(format!("Couldn't open {}: {e}", path.display())),
@@ -1963,8 +1968,11 @@ impl AppView {
     }
 }
 
-fn close_self_window(cx: &mut Context<AppView>) {
-    if let Some(h) = cx.active_window() {
+fn close_self_window(app: &mut AppView, cx: &mut Context<AppView>) {
+    // Prefer the view's own window handle over `cx.active_window()` (which maps
+    // to NSApp.mainWindow and can be None or a different window).
+    let handle = app.own_window.take().or_else(|| cx.active_window());
+    if let Some(h) = handle {
         let _ = h.update(cx, |_, window, _| window.remove_window());
     }
 }
@@ -3768,8 +3776,15 @@ impl AppView {
             .cursor_pointer()
             .hover(|this| this.bg(if primary { mul_alpha(th.accent, 0.85) } else { th.hover }))
             .child(label.to_string())
-            .on_click(move |_, _, cx| {
-                let _ = entity.update(cx, |a, cx| a.dialog_act(act.clone(), cx));
+            .on_click(move |_, window, cx| {
+                let quit = entity.update(cx, |a, cx| a.dialog_act(act.clone(), cx));
+                if quit {
+                    // Close via the dispatch's own window: a nested
+                    // `handle.update` here would fail with "window not found"
+                    // because the window is already checked out by the event
+                    // dispatch, leaving the app running after "Quit Without Saving".
+                    window.remove_window();
+                }
             })
             .into_any_element()
     }
@@ -3849,7 +3864,9 @@ impl AppView {
         div().into_any_element()
     }
 
-    fn dialog_act(&mut self, act: DialogAct, cx: &mut Context<Self>) {
+    /// Returns `true` when the action means "quit now"; the caller then closes
+    /// the window with the `&mut Window` it already holds.
+    fn dialog_act(&mut self, act: DialogAct, cx: &mut Context<Self>) -> bool {
         match act {
             DialogAct::CloseSave => {
                 if let Some(p) = self.confirm_close.take() {
@@ -3877,16 +3894,17 @@ impl AppView {
                 self.save_all(cx);
                 self.confirm_quit = false;
                 self.allow_quit = true;
-                close_self_window(cx);
+                return true;
             }
             DialogAct::QuitDiscard => {
                 self.confirm_quit = false;
                 self.allow_quit = true;
-                close_self_window(cx);
+                return true;
             }
             DialogAct::QuitCancel => self.confirm_quit = false,
         }
         cx.notify();
+        false
     }
 
     fn menu_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -4181,6 +4199,7 @@ fn tilde(p: &Path) -> String {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.own_window = Some(window.window_handle());
         self.pump(cx);
         if !self.focus_lost_registered {
             self.focus_lost_registered = true;
