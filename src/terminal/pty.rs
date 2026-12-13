@@ -103,11 +103,15 @@ impl PtyChild {
 
         let (ev_tx, ev_rx) = flume::unbounded::<PtyEvent>();
 
-        // Reader thread: PTY output -> events.
+        // Reader thread: PTY output -> events. `reader_done` disconnects when
+        // the reader stops (EOF/EIO once every slave fd is closed), so the
+        // waiter can deliver all output before `Exited`.
+        let (reader_done_tx, reader_done) = flume::bounded::<()>(0);
         {
             let mut rd = master.try_clone()?;
             let tx = ev_tx.clone();
             std::thread::spawn(move || {
+                let _done = reader_done_tx;
                 let mut buf = [0u8; 16384];
                 loop {
                     match rd.read(&mut buf) {
@@ -134,6 +138,9 @@ impl PtyChild {
                         Err(_) => break -1,
                     }
                 };
+                // Let the reader drain the child's final output first. Bounded:
+                // a background job that inherited the tty keeps it open.
+                let _ = reader_done.recv_timeout(std::time::Duration::from_millis(250));
                 let _ = tx.send(PtyEvent::Exited(status));
             });
         }

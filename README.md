@@ -23,6 +23,8 @@ cargo build --release
 ./target/release/slate . --base origin/develop # review against another base
 ```
 
+Linux (X11 or Wayland): `scripts/dev/setup-linux.sh` installs the system libraries and builds libghostty-vt from source. Then `source scripts/dev/env.sh` and build as above. For the test, benchmark and screenshot workflow, see [docs/IMPROVING.md](docs/IMPROVING.md).
+
 macOS app bundle:
 
 ```sh

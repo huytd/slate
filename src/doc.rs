@@ -67,12 +67,103 @@ pub struct Doc {
     pub scroll_y: f32,
     pub scroll_x: f32,
     pub find: Option<FindBar>,
-    /// Longest line in chars, cached per version (for horizontal scroll range).
-    longest: (u64, usize),
-    /// Bracket nesting depth at the start of each line, cached per version.
-    pub brackets: (u64, Vec<u16>),
-    /// Symbols of this buffer, cached per version (outline, breadcrumbs).
+    /// Per-line state kept in step with edits (line lengths, symbols, bracket depths).
+    lines: LineCaches,
+    /// Symbols of this buffer as last handed out, per version (outline, breadcrumbs).
     pub syms: (u64, std::sync::Arc<Vec<crate::symbols::Symbol>>),
+}
+
+/// Per-line state that every edit updates in place (see `Doc::splice`), so the
+/// work behind a keystroke is proportional to the edit, not to the file: the
+/// outline rescans only edited lines, the longest line comes from cached
+/// lengths, and bracket depths are extended lazily up to the visible lines.
+#[derive(Default)]
+struct LineCaches {
+    /// False until first use. Also cleared when the caches fall out of step
+    /// (the rope replaced wholesale); they are then rebuilt from scratch.
+    ready: bool,
+    /// `rope.len_lines()` and `rel` that `lens` and `syms` describe.
+    n_lines: usize,
+    rel: String,
+    /// `len_chars()` of each line, line break included.
+    lens: Vec<u32>,
+    /// (version, longest line in chars).
+    longest: (u64, usize),
+    /// Symbols of the buffer, sorted by line.
+    syms: Vec<crate::symbols::Symbol>,
+    /// Running (unclamped) bracket depth at the start of each line, for a
+    /// prefix of the buffer. Extended on demand, cut back at the first edited line.
+    depths: Vec<i32>,
+    depth_comment: String,
+}
+
+impl LineCaches {
+    /// Lines `first..=old_last` were replaced by `first..=new_last` (already in `rope`).
+    fn edited(&mut self, rope: &Rope, rel: &str, first: usize, old_last: usize, new_last: usize) {
+        self.depths.truncate(first + 1);
+        if !self.ready {
+            return;
+        }
+        // Out of step (the rope was replaced without going through `splice`): rebuild later.
+        if self.n_lines + new_last != rope.len_lines() + old_last {
+            self.ready = false;
+            return;
+        }
+        self.lens.splice(first..=old_last, (first..=new_last).map(|l| rope.line(l).len_chars() as u32));
+        let lo = self.syms.partition_point(|s| (s.line as usize) < first);
+        let hi = self.syms.partition_point(|s| (s.line as usize) <= old_last);
+        if new_last != old_last {
+            for s in &mut self.syms[hi..] {
+                s.line = (s.line as i64 + new_last as i64 - old_last as i64) as u32;
+            }
+        }
+        let fresh = crate::symbols::scan_lines(rel, first as u32, (first..=new_last).map(|l| rope.line(l).to_string()));
+        self.syms.splice(lo..hi, fresh);
+        self.n_lines = rope.len_lines();
+    }
+}
+
+/// Change in bracket depth across one line; strings and line comments are skipped.
+fn bracket_delta(line: ropey::RopeSlice, comment: &[char]) -> i32 {
+    let chars: Vec<char> = line.chars().collect();
+    let mut depth = 0;
+    let mut i = 0;
+    let mut in_str = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            if c == '\\' {
+                i += 1;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if !comment.is_empty() && chars[i..].starts_with(comment) {
+            break;
+        } else if matches!(c, '(' | '[' | '{') {
+            depth += 1;
+        } else if matches!(c, ')' | ']' | '}') {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    depth
+}
+
+/// `rope == s` without materialising the rope as a string.
+fn rope_eq(rope: &Rope, s: &str) -> bool {
+    if rope.len_bytes() != s.len() {
+        return false;
+    }
+    let mut at = 0;
+    for chunk in rope.chunks() {
+        if chunk.as_bytes() != &s.as_bytes()[at..at + chunk.len()] {
+            return false;
+        }
+        at += chunk.len();
+    }
+    true
 }
 
 #[derive(Default)]
@@ -125,8 +216,7 @@ impl Doc {
             scroll_y: 0.0,
             scroll_x: 0.0,
             find: None,
-            longest: (u64::MAX, 0),
-            brackets: (u64::MAX, vec![]),
+            lines: LineCaches { longest: (u64::MAX, 0), ..Default::default() },
             syms: (u64::MAX, std::sync::Arc::new(vec![])),
         }
     }
@@ -168,7 +258,7 @@ impl Doc {
         if let Some(c) = self.dirty_cache.get() {
             return c;
         }
-        let c = self.rope.to_string() != self.saved_text;
+        let c = !rope_eq(&self.rope, &self.saved_text);
         self.dirty_cache.set(Some(c));
         c
     }
@@ -258,21 +348,59 @@ impl Doc {
                 now,
             ));
         }
-        let line = self.rope.char_to_line(start);
-        self.rope.remove(start..end);
-        self.rope.insert(start, text);
+        self.splice(start, end - start, text);
         if let Some((g, _, t)) = &mut self.open_group {
             g.edits.push(Edit { at: start, removed, inserted: text.to_string() });
             *t = now;
         }
         self.redo.clear();
+    }
+
+    /// The only place the text changes: replace `remove` chars at `at` with
+    /// `insert`, then bring the per-line caches up to date for just those lines.
+    fn splice(&mut self, at: usize, remove: usize, insert: &str) {
+        let line = self.rope.char_to_line(at);
+        if !self.lines.ready && self.hl.is_unused() {
+            // Nothing cached yet: the next query rebuilds from scratch anyway.
+            self.rope.remove(at..at + remove);
+            self.rope.insert(at, insert);
+            self.touched(line);
+            return;
+        }
+        // Start a line early: a "\r" before `at` can pair with a "\n" at `at`.
+        let first = self.rope.char_to_line(at.saturating_sub(1));
+        let old_last = self.rope.char_to_line(at + remove);
+        self.rope.remove(at..at + remove);
+        self.rope.insert(at, insert);
+        let new_last = self.rope.char_to_line(at + insert.chars().count());
+        if self.lines.ready {
+            self.lines.edited(&self.rope, &self.rel, first, old_last, new_last);
+        }
+        self.hl.edited(first, old_last, new_last);
         self.touched(line);
+    }
+
+    /// Make sure the line caches describe the current rope and path; rebuilds
+    /// them from scratch if not (first use, or the rope was replaced wholesale).
+    /// Returns true if it rebuilt.
+    fn sync_lines(&mut self) -> bool {
+        let c = &mut self.lines;
+        if c.ready && c.n_lines == self.rope.len_lines() && c.rel == self.rel {
+            return false;
+        }
+        c.lens = self.rope.lines().map(|l| l.len_chars() as u32).collect();
+        c.syms = crate::symbols::scan_text(&self.rel, self.rope.lines().map(|l| l.to_string()));
+        c.depths.clear();
+        c.longest = (u64::MAX, 0);
+        c.n_lines = self.rope.len_lines();
+        c.rel = self.rel.clone();
+        c.ready = true;
+        true
     }
 
     fn touched(&mut self, line: usize) {
         self.version += 1;
         self.dirty_cache.set(None);
-        self.hl.invalidate_from(line);
         self.dirty_from = Some(self.dirty_from.map_or(line, |l| l.min(line)));
     }
 
@@ -300,10 +428,7 @@ impl Doc {
         self.close_group();
         let Some(g) = self.undo.pop() else { return };
         for e in g.edits.iter().rev() {
-            let line = self.rope.char_to_line(e.at.min(self.rope.len_chars()));
-            self.rope.remove(e.at..e.at + e.inserted.chars().count());
-            self.rope.insert(e.at, &e.removed);
-            self.touched(line);
+            self.splice(e.at, e.inserted.chars().count(), &e.removed);
         }
         (self.cursor, self.anchor) = g.before;
         self.clamp();
@@ -315,10 +440,7 @@ impl Doc {
         self.close_group();
         let Some(g) = self.redo.pop() else { return };
         for e in &g.edits {
-            let line = self.rope.char_to_line(e.at.min(self.rope.len_chars()));
-            self.rope.remove(e.at..e.at + e.removed.chars().count());
-            self.rope.insert(e.at, &e.inserted);
-            self.touched(line);
+            self.splice(e.at, e.removed.chars().count(), &e.inserted);
         }
         (self.cursor, self.anchor) = g.after;
         self.clamp();
@@ -814,56 +936,45 @@ impl Doc {
 
     /// Symbols of the current buffer contents (rescanned only when the text changes).
     pub fn symbols(&mut self) -> std::sync::Arc<Vec<crate::symbols::Symbol>> {
-        if self.syms.0 != self.version {
-            let v = crate::symbols::scan_text(&self.rel, self.rope.lines().map(|l| l.to_string()));
-            self.syms = (self.version, std::sync::Arc::new(v));
+        if self.sync_lines() || self.syms.0 != self.version {
+            self.syms = (self.version, std::sync::Arc::new(self.lines.syms.clone()));
         }
         self.syms.1.clone()
     }
 
-    /// Bracket depth at the start of each line. Strings and line comments are skipped with a
-    /// cheap lexer; it only drives bracket colours, so being occasionally off is harmless.
-    pub fn bracket_depths(&mut self, comment: &str) -> &Vec<u16> {
-        if self.brackets.0 != self.version {
-            let mut v = Vec::with_capacity(self.rope.len_lines());
-            let mut depth: i32 = 0;
-            let cmt: Vec<char> = comment.chars().collect();
-            for line in self.rope.lines() {
-                v.push(depth.max(0) as u16);
-                let chars: Vec<char> = line.chars().collect();
-                let mut i = 0;
-                let mut in_str = false;
-                while i < chars.len() {
-                    let c = chars[i];
-                    if in_str {
-                        if c == '\\' {
-                            i += 1;
-                        } else if c == '"' {
-                            in_str = false;
-                        }
-                    } else if c == '"' {
-                        in_str = true;
-                    } else if !cmt.is_empty() && chars[i..].starts_with(&cmt) {
-                        break;
-                    } else if matches!(c, '(' | '[' | '{') {
-                        depth += 1;
-                    } else if matches!(c, ')' | ']' | '}') {
-                        depth -= 1;
-                    }
-                    i += 1;
-                }
-            }
-            self.brackets = (self.version, v);
+    /// Bracket depth at the start of lines `a..b` (0 past the end). Strings and line
+    /// comments are skipped with a cheap lexer; it only drives bracket colours, so
+    /// being occasionally off is harmless. Depths are computed once per line and
+    /// kept until an edit above them, so this costs O(lines not yet computed).
+    pub fn bracket_depths(&mut self, comment: &str, a: usize, b: usize) -> Vec<u16> {
+        self.sync_lines();
+        let c = &mut self.lines;
+        if c.depth_comment != comment {
+            c.depths.clear();
+            c.depth_comment = comment.to_string();
         }
-        &self.brackets.1
+        let want = b.min(self.rope.len_lines());
+        if c.depths.len() < want {
+            let cmt: Vec<char> = comment.chars().collect();
+            if c.depths.is_empty() {
+                c.depths.push(0);
+            }
+            // Depth at the start of line k+1 = depth at k + the change across line k.
+            let k = c.depths.len() - 1;
+            for line in self.rope.lines_at(k).take(want - c.depths.len()) {
+                let d = c.depths.last().copied().unwrap_or(0) + bracket_delta(line, &cmt);
+                c.depths.push(d);
+            }
+        }
+        (a..b).map(|l| c.depths.get(l).map_or(0, |&d| d.max(0) as u16)).collect()
     }
 
     pub fn longest_line(&mut self) -> usize {
-        if self.longest.0 != self.version {
-            let n = self.rope.lines().map(|l| l.len_chars()).max().unwrap_or(0);
-            self.longest = (self.version, n);
+        if self.sync_lines() || self.lines.longest.0 != self.version {
+            let n = self.lines.lens.iter().copied().max().unwrap_or(0) as usize;
+            self.lines.longest = (self.version, n);
         }
-        self.longest.1
+        self.lines.longest.1
     }
 
     pub fn home(&mut self, extend: bool) {
@@ -1001,6 +1112,219 @@ mod tests {
         }
         assert_eq!(d.rope.to_string(), "hello");
         assert!(!d.dirty());
+    }
+
+    // ── per-line caches must match a from-scratch computation after any edit ──
+
+    /// Reference bracket depths: the original whole-buffer algorithm.
+    fn oracle_depths(rope: &Rope, comment: &str) -> Vec<u16> {
+        let mut v = Vec::with_capacity(rope.len_lines());
+        let mut depth: i32 = 0;
+        let cmt: Vec<char> = comment.chars().collect();
+        for line in rope.lines() {
+            v.push(depth.max(0) as u16);
+            let chars: Vec<char> = line.chars().collect();
+            let mut i = 0;
+            let mut in_str = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if in_str {
+                    if c == '\\' {
+                        i += 1;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                } else if c == '"' {
+                    in_str = true;
+                } else if !cmt.is_empty() && chars[i..].starts_with(&cmt) {
+                    break;
+                } else if matches!(c, '(' | '[' | '{') {
+                    depth += 1;
+                } else if matches!(c, ')' | ']' | '}') {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+        }
+        v
+    }
+
+    fn sym_key(s: &crate::symbols::Symbol) -> (String, &'static str, u32, u32, u16) {
+        (s.name.to_string(), s.kind.label(), s.line, s.col, s.indent)
+    }
+
+    /// Bracket depths for lines `a..b` through the public API.
+    fn depths(d: &mut Doc, comment: &str, a: usize, b: usize) -> Vec<u16> {
+        d.bracket_depths(comment, a, b)
+    }
+
+    fn assert_caches_match(d: &mut Doc, step: &str) {
+        let text = d.rope.to_string();
+        let want_syms: Vec<_> = crate::symbols::scan_text(&d.rel, d.rope.lines().map(|l| l.to_string()))
+            .iter()
+            .map(sym_key)
+            .collect();
+        let got_syms: Vec<_> = d.symbols().iter().map(sym_key).collect();
+        assert_eq!(got_syms, want_syms, "symbols after {step}");
+        let want_longest = d.rope.lines().map(|l| l.len_chars()).max().unwrap_or(0);
+        assert_eq!(d.longest_line(), want_longest, "longest_line after {step}");
+        let n = d.rope.len_lines();
+        let want = oracle_depths(&d.rope, "//");
+        assert_eq!(depths(d, "//", 0, n), want, "bracket depths after {step}");
+        // A window in the middle, including lines past the end (reported as 0).
+        let (a, b) = (n / 3, n / 3 + 7);
+        let want_win: Vec<u16> = (a..b).map(|l| want.get(l).copied().unwrap_or(0)).collect();
+        assert_eq!(depths(d, "//", a, b), want_win, "bracket depth window after {step}");
+        assert_eq!(d.dirty(), text != d.saved_text, "dirty after {step}");
+    }
+
+    /// Tiny deterministic PRNG so the edit scripts are reproducible.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    const SAMPLE: &str = "use std::fmt;\n\npub struct Point { x: i32, y: i32 }\n\nimpl Point {\n    pub fn new(x: i32) -> Self {\n        let s = \"a (string) { with } brackets\";\n        // a comment ( with { brackets\n        Point { x, y: 0 }\n    }\n\n    fn len(&self) -> f64 { 0.0 }\n}\n\nenum Shape { Circle, Square }\n\nfn main() {\n    let p = Point::new(1);\n}\n";
+    const SNIPPETS: &[&str] = &[
+        "x", "(", ")", "{", "}\n", "\n", "\n\n", "\"", "// ", "fn added() {}\n", "    pub fn method(&self) {\n        call(\n    }\n",
+        "struct New;\n", "\r", "\r\n", "\u{2028}", "trait T {\n", "é", "let s = \"(\";\n", "mod m {\n}\n",
+    ];
+
+    #[test]
+    fn line_caches_match_full_recompute_under_random_edits() {
+        for seed in 1..=12u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x1000_0000_01B3));
+            let mut d = doc(SAMPLE);
+            assert_caches_match(&mut d, "open");
+            for step in 0..160 {
+                let len = d.rope.len_chars();
+                let op = rng.below(10);
+                let what = match op {
+                    0..=2 => {
+                        let at = rng.below(len + 1);
+                        d.set_cursor(at, false);
+                        let s = SNIPPETS[rng.below(SNIPPETS.len())];
+                        d.insert(s);
+                        format!("insert {s:?} at {at}")
+                    }
+                    3 => {
+                        let a = rng.below(len + 1);
+                        let b = (a + rng.below(40)).min(len);
+                        d.select(a, b);
+                        d.backspace(false);
+                        format!("delete {a}..{b}")
+                    }
+                    4 => {
+                        let at = rng.below(len + 1);
+                        d.set_cursor(at, false);
+                        let c = ['a', '(', '}', '\n', '"'][rng.below(5)];
+                        d.type_char(c);
+                        format!("type {c:?} at {at}")
+                    }
+                    5 => {
+                        d.seal();
+                        d.undo();
+                        "undo".into()
+                    }
+                    6 => {
+                        d.redo();
+                        "redo".into()
+                    }
+                    7 => {
+                        let at = rng.below(len + 1);
+                        d.set_cursor(at, false);
+                        d.move_lines(rng.below(2) == 0);
+                        format!("move line at {at}")
+                    }
+                    8 => {
+                        let a = rng.below(len + 1);
+                        let b = (a + rng.below(200)).min(len);
+                        d.select(a, b);
+                        d.toggle_comment("//");
+                        format!("toggle comment {a}..{b}")
+                    }
+                    _ => {
+                        let n = d.replace_all("Point", "Pt", true);
+                        format!("replace_all ({n})")
+                    }
+                };
+                assert_caches_match(&mut d, &format!("seed {seed} step {step}: {what}"));
+            }
+            // Unwind everything, then redo everything.
+            while !d.undo.is_empty() {
+                d.undo();
+            }
+            assert_caches_match(&mut d, &format!("seed {seed}: undo all"));
+            assert_eq!(d.rope.to_string(), SAMPLE);
+            while !d.redo.is_empty() {
+                d.redo();
+            }
+            assert_caches_match(&mut d, &format!("seed {seed}: redo all"));
+        }
+    }
+
+    #[test]
+    fn highlighting_follows_edits_undo_and_redo() {
+        use crate::syntax::{BUILTIN_THEME, HlCache, Syntax};
+        let syn = Syntax::new(BUILTIN_THEME);
+        syn.set();
+        let src = "fn f() {\n    let s = 1;\n}\n/* c */\nstruct S;\n".repeat(30);
+        let mut d = doc(&src);
+        let path = d.path.clone();
+        let check = |d: &mut Doc, what: &str| {
+            let (n, rope) = (d.rope.len_lines(), d.rope.clone());
+            d.hl.get(&syn, &path, &rope, 60, 100);
+            while d.hl.work(&syn, &path, &rope, std::time::Duration::from_secs(5)) {}
+            let want = HlCache::new().get(&syn, &path, &rope, 0, n);
+            assert_eq!(d.hl.get_display(&syn, &path, &rope, 0, n), want, "{what}");
+        };
+        check(&mut d, "initial");
+        // Open a string on line 61 and a block comment on line 70: both
+        // change every line below them.
+        d.cursor = d.rope.line_to_char(61) + 12;
+        for c in "\"oops".chars() {
+            d.type_char(c);
+        }
+        check(&mut d, "after typing a quote");
+        d.cursor = d.rope.line_to_char(70);
+        d.newline();
+        d.type_char('/');
+        d.type_char('*');
+        check(&mut d, "after Enter and an open comment");
+        while !d.undo.is_empty() {
+            d.undo();
+        }
+        check(&mut d, "after undoing everything");
+        d.redo();
+        check(&mut d, "after one redo");
+    }
+
+    #[test]
+    fn line_caches_follow_save_and_rename() {
+        let mut d = doc(SAMPLE);
+        d.set_cursor(0, false);
+        d.insert("fn top() {}\n");
+        assert_caches_match(&mut d, "insert");
+        d.saved_text = d.rope.to_string(); // as after save()
+        d.saved_version = d.version;
+        assert_caches_match(&mut d, "saved");
+        // Same length, different content: still dirty.
+        d.select(0, 2);
+        d.insert("ab");
+        assert_caches_match(&mut d, "same-length edit");
+        // Renaming to a file with another language changes what counts as a symbol.
+        d.rel = "x.py".into();
+        assert_caches_match(&mut d, "rename to .py");
+        d.rel = "notes.txt".into();
+        assert!(d.symbols().is_empty());
     }
 
     #[test]
