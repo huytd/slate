@@ -5001,6 +5001,10 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
         bind!(format!("{p}-left"), EdHome, ed);
         bind!(format!("{p}-right"), EdEnd, ed);
         bind!(format!("{p}-backspace"), EdLineBackspace, ed);
+        // gpui matches keystrokes strictly, so cmd-left never fires for
+        // cmd-shift-left — bind the selecting variants explicitly.
+        bind!(format!("{p}-shift-left"), EdSelectHome, ed);
+        bind!(format!("{p}-shift-right"), EdSelectEnd, ed);
     }
     bind!(format!("{p}-enter"), EdInsertLineBelow, ed);
     bind!(format!("{p}-shift-enter"), EdInsertLineAbove, ed);
@@ -5041,6 +5045,10 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
     bind!(format!("{w}-backspace"), InputDeleteWordLeft, inp);
     bind!(format!("{w}-delete"), InputDeleteWordRight, inp);
     bind!(format!("{p}-backspace"), InputDeleteToStart, inp);
+    if MAC {
+        bind!(format!("{p}-shift-left"), InputSelectHome, inp);
+        bind!(format!("{p}-shift-right"), InputSelectEnd, inp);
+    }
     bind!(format!("{p}-a"), InputSelectAll, inp);
     bind!(format!("{p}-c"), InputCopy, inp);
     bind!(format!("{p}-x"), InputCut, inp);
