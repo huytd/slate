@@ -4,6 +4,59 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 5: highlighting stops where an edit stops mattering
+
+Proof: [`proof/round-5/`](proof/round-5/).
+
+**Problem.** After every edit, background highlighting re-parsed from the
+edit to the end of the file (B6), in 4 ms slices, one per frame. Typing a line
+in the middle of a 12k-line file kept the editor drawing frames for seconds
+afterwards and used most of a CPU core. In a 125k-line file, one key in the
+middle re-parsed ~62k lines.
+
+**Cause.** `HlCache::edited` threw away every parser checkpoint below the edit.
+
+**Change.** Checkpoints below an edit now move with their text into a
+`pending` list. When the walk from the edit reaches one whose parser state is
+identical, the edit's effect has ended. Every line after it that came from the
+same earlier walk is still right, so it turns fresh without being parsed
+again, and that walk's checkpoints are adopted. Walks are numbered so a line
+is only revived by a checkpoint from the walk that produced it. Without that,
+an edit landing while background work was part-way through the previous one
+could revive lines that no longer match (a test catches this). A walk that
+continues from a checkpoint keeps its number only if no edit came since that
+walk began.
+
+**Tests.**
+- New: typing, Enter and deleting lines mid-file each cost ≤ 3 checkpoint
+  chunks (192 lines) of background work, and the result equals a fresh
+  highlight. An unclosed raw string still re-parses everything below it.
+- New: edits that land while background work is part-way through, checked
+  against a fresh highlight after each one.
+- The random-edit test now interrupts background work at random points.
+- Two mutations were checked to fail the tests: disabling the state match,
+  and reviving lines from any walk.
+
+**Results.** `perf-ab.sh` against the benchmark commit, 5 interleaved runs a side:
+
+| Metric | Before | After |
+|---|---:|---:|
+| `syntax.settle_lines_after_key.huge` | 62,187 lines | 64 lines |
+| `syntax.settle_after_key.huge` | 3,722 ms | 6.1 ms |
+| `app.settle_frames.big` (5 s after typing) | 42 | 0 |
+| `app.settle_cpu.big` | 61% | 1.2% |
+
+Nothing regressed. Screenshots show highlighting is still exact when an edit
+does change everything below it (an unclosed raw string), and the before and
+after builds render pixel-identical editors.
+
+**Harness fix.** The first A/B run of this round compared the base build with
+itself. `perf-ab.sh` built both sides into one cargo target dir, and since
+cargo judges freshness by mtime (the base worktree's files are newer), the
+working tree's build was taken as up to date. Each side now gets its own
+target dir, and the script aborts if different sources build identical
+binaries. Round 4's A/A run is unaffected: its two sides were the same code.
+
 ## Round 4: a before/after comparison that survives a noisy machine
 
 Proof: [`proof/round-4/`](proof/round-4/).
@@ -170,6 +223,6 @@ Candidates found while working. Pick from here, and add to it.
 |---|---|---|---|
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
-| B6 | perf/battery | After every edit, background highlighting re-parses from the edit to the end of the file (~65k lines at line 60k of the huge file), requesting a frame every 50 ms until done. Stop early once the parser state at a checkpoint matches the state from before the edit (shifted by the line delta). | `hl_work true` in the frame trace long after typing stops; `HlCache::work` |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
+| B10 | perf | With the find bar open, `find_all` runs on the UI thread in paint after every edit and query key: ~125 ms a frame in the 125k-line file (allocates a `Vec<char>` per line). | `doc.find_all.huge`; editor.rs prepaint |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |

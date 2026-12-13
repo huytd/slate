@@ -13,7 +13,7 @@
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::doc::{Doc, find_all};
 use crate::symbols::{self, SearchOpts, line_comment};
@@ -165,6 +165,25 @@ fn perf_syntax() {
         hl.edited(10, 10, 10);
         hl.get(&syn, &path, &doc.rope, n / 2, n / 2 + VIEWPORT).len()
     });
+
+    // One key typed mid-way through a huge file whose highlighting is complete:
+    // the background `work` (4 ms slices, one per frame) until every line is
+    // exact again. Lines parsed is the deterministic twin of the time.
+    let huge = huge_file(&root);
+    let mut doc = Doc::open(&huge, "huge.rs".into());
+    let n = doc.rope.len_lines();
+    while doc.hl.work(&syn, &huge, &doc.rope, Duration::from_secs(60)) {}
+    doc.goto(n / 2, 0);
+    let mut parsed = vec![];
+    bench("syntax.settle_after_key.huge", 3, || {
+        doc.type_char('x');
+        let top = n / 2 - VIEWPORT / 2;
+        doc.hl.get(&syn, &huge, &doc.rope, top, top + VIEWPORT);
+        let before = doc.hl.highlighted;
+        while doc.hl.work(&syn, &huge, &doc.rope, Duration::from_millis(4)) {}
+        parsed.push((doc.hl.highlighted - before) as f64);
+    });
+    report("syntax.settle_lines_after_key.huge", "lines", parsed);
 }
 
 // ---------------------------------------------------------------------------
