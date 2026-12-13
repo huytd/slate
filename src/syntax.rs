@@ -3,8 +3,10 @@
 //! Editors highlight incrementally: parser state is checkpointed every `CHUNK` lines so an
 //! edit only invalidates what follows it, and only the visible lines (plus the walk from the
 //! nearest checkpoint) are highlighted each frame. A small per-frame budget keeps extending
-//! the checkpoints in the background so far jumps stay exact.
+//! the checkpoints in the background so far jumps stay exact, and after an edit it stops as
+//! soon as the parser state matches the one from before the edit (see `HlCache`).
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -229,11 +231,35 @@ fn highlight_one(
     Arc::new(out)
 }
 
-struct Near {
+/// An exact parser state at the start of `line`, from walk `run`.
+struct Cp {
     line: usize,
-    exact: bool,
+    run: u32,
     ps: ParseState,
     hs: HighlightState,
+}
+
+/// A line's tokens. `run` names the walk that produced them (0: an
+/// approximate one); `fresh` is false once an edit above may have changed them.
+#[derive(Clone)]
+struct Line {
+    toks: LineToks,
+    fresh: bool,
+    run: u32,
+}
+
+struct Near {
+    line: usize,
+    /// 0 if the state came from an approximate walk.
+    run: u32,
+    ps: ParseState,
+    hs: HighlightState,
+}
+
+enum Stop {
+    End,
+    Budget,
+    Converged,
 }
 
 /// Incremental highlighting state for one document.
@@ -243,23 +269,49 @@ struct Near {
 /// the edit down as stale. The viewport (`get`) only takes fresh lines and
 /// re-highlights the rest; decoration such as the minimap (`get_display`)
 /// shows stale ones until background `work` refreshes them.
+///
+/// Checkpoints below an edit are kept, moved with their text, as `pending`.
+/// When the walk from the edit reaches one with an identical parser state, the
+/// edit's effect has ended: every line after it that the same earlier walk
+/// produced is still right, so it turns fresh without being parsed again.
+/// Walks are numbered (`run`) so this never revives a line from another walk,
+/// whose state there may differ.
 pub struct HlCache {
     syntax_name: Option<String>,
     resolved: bool,
-    checkpoints: Vec<(ParseState, HighlightState)>,
-    lines: Vec<Option<(LineToks, bool)>>,
+    /// Exact for the current text, in line order. The last is the frontier:
+    /// every line above it is fresh and exact.
+    cps: Vec<Cp>,
+    /// Checkpoints from before the latest edits, below the frontier, in line
+    /// order and moved with their text; trusted only once a walk matches one.
+    pending: VecDeque<Cp>,
+    lines: Vec<Option<Line>>,
     /// Parser state at the start of the line last edited, so typing on one
     /// line re-highlights from there rather than from the checkpoint before it.
-    /// Not exact if it came from an approximate walk.
     near: Option<Near>,
     last_edit: Option<usize>,
+    /// The last walk number handed out.
+    last_run: u32,
+    /// Walks numbered up to this one ran before the latest edit.
+    edit_run: u32,
     /// Lines run through the parser so far (for tests and benchmarks).
     pub highlighted: u64,
 }
 
 impl HlCache {
     pub fn new() -> Self {
-        HlCache { syntax_name: None, resolved: false, checkpoints: vec![], lines: vec![], near: None, last_edit: None, highlighted: 0 }
+        HlCache {
+            syntax_name: None,
+            resolved: false,
+            cps: vec![],
+            pending: VecDeque::new(),
+            lines: vec![],
+            near: None,
+            last_edit: None,
+            last_run: 0,
+            edit_run: 0,
+            highlighted: 0,
+        }
     }
 
     /// Call after every edit: lines `first..=old_last` (0-based) were replaced
@@ -269,14 +321,25 @@ impl HlCache {
             let end = (old_last + 1).min(self.lines.len());
             self.lines.splice(first..end, std::iter::repeat_n(None, new_last + 1 - first));
         }
-        for (_, fresh) in self.lines.iter_mut().skip(first).flatten() {
-            *fresh = false;
+        for line in self.lines.iter_mut().skip(first).flatten() {
+            line.fresh = false;
         }
-        // checkpoint k holds the state at the start of line k*CHUNK; it stays valid if k*CHUNK <= first
-        self.checkpoints.truncate(first / CHUNK + 1);
+        // A checkpoint holds the state at the start of its line: still exact at
+        // or above `first`, gone inside the edit, moved and pending below it.
+        let keep = self.cps.partition_point(|c| c.line <= first);
+        let below: Vec<Cp> = self.cps.drain(keep..).chain(self.pending.drain(..)).collect();
+        for mut c in below {
+            if c.line > old_last {
+                c.line = c.line - old_last + new_last;
+            } else if c.line > first {
+                continue;
+            }
+            self.pending.push_back(c);
+        }
         if self.near.as_ref().is_some_and(|n| n.line > first) {
             self.near = None;
         }
+        self.edit_run = self.last_run;
         self.last_edit = Some(first);
     }
 
@@ -302,18 +365,32 @@ impl HlCache {
         syn.set().find_syntax_by_name(name)
     }
 
-    fn fit(&mut self, n_lines: usize) {
-        self.lines.resize(n_lines, None);
-    }
-
-    fn put(&mut self, l: usize, toks: LineToks) {
-        if let Some(slot) = self.lines.get_mut(l) {
-            *slot = Some((toks, true));
+    /// Size the line vector and make sure there is a checkpoint at line 0.
+    fn prepare(&mut self, syntax: &SyntaxReference, hl: &Highlighter, n_lines: usize) {
+        self.lines.resize_with(n_lines, || None);
+        if self.cps.is_empty() {
+            self.last_run += 1;
+            self.cps.push(Cp { line: 0, run: self.last_run, ps: ParseState::new(syntax), hs: HighlightState::new(hl, ScopeStack::new()) });
         }
     }
 
+    /// The number for a walk that continues from a state walk `g` produced:
+    /// `g` itself if no edit came since `g` began, so the two read as one walk.
+    fn run_from(&mut self, g: u32) -> u32 {
+        if g > self.edit_run {
+            g
+        } else {
+            self.last_run += 1;
+            self.last_run
+        }
+    }
+
+    fn is_fresh(&self, l: usize) -> bool {
+        self.lines[l].as_ref().is_some_and(|x| x.fresh)
+    }
+
     fn collect(&self, a: usize, b: usize) -> Vec<Option<LineToks>> {
-        self.lines[a..b].iter().map(|e| e.as_ref().map(|(t, _)| t.clone())).collect()
+        self.lines[a..b].iter().map(|e| e.as_ref().map(|x| x.toks.clone())).collect()
     }
 
     /// Styled runs for lines `a..b` (clamped), exact for the current text.
@@ -325,47 +402,33 @@ impl HlCache {
             return vec![];
         }
         let Some(syntax) = self.resolve(syn, path, rope) else { return vec![None; b - a] };
-        self.fit(n_lines);
-        // Lines above the first stale one are already exact: start there.
-        let Some(f) = (a..b).find(|&l| !matches!(self.lines[l], Some((_, true)))) else {
-            return self.collect(a, b);
-        };
         let hl = Highlighter::new(&syn.theme);
         let ss = syn.set();
-        if self.checkpoints.is_empty() {
-            self.checkpoints.push((ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new())));
+        self.prepare(syntax, &hl, n_lines);
+        loop {
+            // Lines above the first stale one are already exact: start there.
+            let Some(f) = (a..b).find(|&l| !self.is_fresh(l)) else { return self.collect(a, b) };
+            // Where to start parsing: the closest exact state (a checkpoint, or
+            // the edited line); else the edited line's approximate state; else a
+            // fresh parse a little above `f`, which background work corrects later.
+            let k = self.cps.partition_point(|c| c.line <= f) - 1;
+            let cp_line = self.cps[k].line;
+            let cp_ok = f - cp_line <= MAX_WALK;
+            let near = self.near.as_ref().filter(|n| cp_line < n.line && n.line <= f && f - n.line <= MAX_WALK);
+            let near = near.filter(|n| n.run != 0 || !cp_ok).map(|n| (n.line, n.run, n.ps.clone(), n.hs.clone()));
+            let (start, run, frontier, ps, hs) = match near {
+                Some((line, 0, ps, hs)) => (line, 0, false, ps, hs),
+                Some((line, g, ps, hs)) => (line, self.run_from(g), false, ps, hs),
+                None if cp_ok => {
+                    let (g, ps, hs) = (self.cps[k].run, self.cps[k].ps.clone(), self.cps[k].hs.clone());
+                    (cp_line, self.run_from(g), k + 1 == self.cps.len(), ps, hs)
+                }
+                None => (f.saturating_sub(APPROX_LEAD), 0, false, ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new())),
+            };
+            if !matches!(self.walk(rope, &hl, ss, start, run, frontier, ps, hs, f, b, &mut || false), Stop::Converged) {
+                return self.collect(a, b);
+            }
         }
-        // Where to start parsing: the closest exact state (a checkpoint, or the
-        // edited line); else the edited line's approximate state; else a fresh
-        // parse a little above `f`, which background work corrects later.
-        let k = (f / CHUNK).min(self.checkpoints.len() - 1);
-        let cp_ok = f - k * CHUNK <= MAX_WALK;
-        let near = self.near.as_ref().filter(|n| k * CHUNK < n.line && n.line <= f && f - n.line <= MAX_WALK);
-        let near = near.filter(|n| n.exact || !cp_ok);
-        let (mut start, exact, (mut ps, mut hs)) = match near {
-            Some(n) => (n.line, n.exact, (n.ps.clone(), n.hs.clone())),
-            None if cp_ok => (k * CHUNK, true, self.checkpoints[k].clone()),
-            None => (f.saturating_sub(APPROX_LEAD), false, (ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new()))),
-        };
-        let mut buf = String::new();
-        while start < b {
-            if exact && start % CHUNK == 0 && start / CHUNK == self.checkpoints.len() {
-                self.checkpoints.push((ps.clone(), hs.clone()));
-            }
-            if Some(start) == self.last_edit && self.near.as_ref().is_none_or(|n| n.line != start || (exact && !n.exact)) {
-                self.near = Some(Near { line: start, exact, ps: ps.clone(), hs: hs.clone() });
-            }
-            line_text(rope, start, &mut buf);
-            let len = buf.trim_end_matches(['\n', '\r']).len();
-            let toks = highlight_one(&buf, len, &mut ps, &mut hs, &hl, ss);
-            self.highlighted += 1;
-            // Lines above `f` came from an exact walk: keep them too.
-            if exact || start >= f {
-                self.put(start, toks);
-            }
-            start += 1;
-        }
-        self.collect(a, b)
     }
 
     /// Like `get`, but shows lines' last known tokens even if an edit above
@@ -378,7 +441,7 @@ impl HlCache {
         if a >= b || !syn.ready() {
             return self.get(syn, path, rope, a, b);
         }
-        self.fit(n_lines);
+        self.lines.resize_with(n_lines, || None);
         // Highlight only the span of lines that have no tokens at all.
         let missing = |l: &usize| self.lines[*l].is_none();
         if let (Some(m0), Some(m1)) = ((a..b).find(missing), (a..b).rev().find(missing)) {
@@ -387,40 +450,114 @@ impl HlCache {
         self.collect(a, b)
     }
 
-    /// Extend exact checkpoints for up to `budget`. Returns true if more work remains.
+    /// Make every line exact, extending checkpoints, for up to `budget`.
+    /// Returns true if more work remains.
     pub fn work(&mut self, syn: &Syntax, path: &Path, rope: &Rope, budget: Duration) -> bool {
+        let t0 = Instant::now();
+        self.work_until(syn, path, rope, &mut || t0.elapsed() > budget)
+    }
+
+    /// `work`, stopping when `stop` says so; it is asked after each new checkpoint.
+    fn work_until(&mut self, syn: &Syntax, path: &Path, rope: &Rope, stop: &mut dyn FnMut() -> bool) -> bool {
         let Some(syntax) = self.resolve(syn, path, rope) else { return !syn.ready() };
         let n_lines = rope.len_lines();
-        self.fit(n_lines);
         let hl = Highlighter::new(&syn.theme);
         let ss = syn.set();
-        if self.checkpoints.is_empty() {
-            self.checkpoints.push((ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new())));
-        }
-        let t0 = Instant::now();
-        let mut buf = String::new();
+        self.prepare(syntax, &hl, n_lines);
         loop {
-            let k = self.checkpoints.len() - 1;
-            let from = k * CHUNK;
-            let to = (from + CHUNK).min(n_lines);
-            if to == n_lines && self.lines[from..].iter().all(|e| matches!(e, Some((_, true)))) {
+            let c = self.cps.last().unwrap();
+            let start = c.line;
+            if self.lines[start..].iter().all(|e| e.as_ref().is_some_and(|x| x.fresh && x.run != 0)) {
                 return false;
             }
-            let (mut ps, mut hs) = self.checkpoints[k].clone();
-            for l in from..to {
-                line_text(rope, l, &mut buf);
-                let len = buf.trim_end_matches(['\n', '\r']).len();
-                let toks = highlight_one(&buf, len, &mut ps, &mut hs, &hl, ss);
-                self.highlighted += 1;
-                // Approximate and stale lines get replaced by exact ones as we pass them.
-                self.put(l, toks);
+            let (g, ps, hs) = (c.run, c.ps.clone(), c.hs.clone());
+            let run = self.run_from(g);
+            match self.walk(rope, &hl, ss, start, run, true, ps, hs, start, n_lines, stop) {
+                Stop::End => return false,
+                Stop::Budget => return true,
+                Stop::Converged if stop() => return true,
+                Stop::Converged => {}
             }
-            if to == n_lines {
-                return false; // the tail after the last checkpoint is fresh now
+        }
+    }
+
+    /// Parse lines `start..end` from state (`ps`, `hs`), which walk `run`
+    /// produced (0: approximate), storing each line's tokens (only from `f` on
+    /// if approximate). A walk from the frontier also extends the checkpoints,
+    /// checking `stop` after each, and stops early if it meets a pending one
+    /// with its state (`Converged`: the frontier has moved).
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &mut self,
+        rope: &Rope,
+        hl: &Highlighter,
+        ss: &SyntaxSet,
+        start: usize,
+        run: u32,
+        frontier: bool,
+        mut ps: ParseState,
+        mut hs: HighlightState,
+        f: usize,
+        end: usize,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Stop {
+        let mut buf = String::new();
+        let mut last_cp = start;
+        for l in start..end {
+            if frontier && l > start {
+                while self.pending.front().is_some_and(|c| c.line < l) {
+                    self.pending.pop_front();
+                }
+                if let Some(c) = self.pending.front().filter(|c| c.line == l) {
+                    if c.ps == ps && c.hs == hs {
+                        self.converge();
+                        return Stop::Converged;
+                    }
+                    self.pending.pop_front();
+                }
+                if l - last_cp == CHUNK {
+                    self.cps.push(Cp { line: l, run, ps: ps.clone(), hs: hs.clone() });
+                    last_cp = l;
+                    if stop() {
+                        return Stop::Budget;
+                    }
+                }
             }
-            self.checkpoints.push((ps, hs));
-            if t0.elapsed() > budget {
-                return true;
+            if Some(l) == self.last_edit && self.near.as_ref().is_none_or(|n| n.line != l || (run != 0 && n.run == 0)) {
+                self.near = Some(Near { line: l, run, ps: ps.clone(), hs: hs.clone() });
+            }
+            line_text(rope, l, &mut buf);
+            let len = buf.trim_end_matches(['\n', '\r']).len();
+            let toks = highlight_one(&buf, len, &mut ps, &mut hs, hl, ss);
+            self.highlighted += 1;
+            // Lines above `f` came from an exact walk: keep them too.
+            if run != 0 || l >= f {
+                if let Some(slot) = self.lines.get_mut(l) {
+                    *slot = Some(Line { toks, fresh: true, run });
+                }
+            }
+        }
+        Stop::End
+    }
+
+    /// The frontier walk just reached the first pending checkpoint with the
+    /// same state. Revive the lines its walk produced from there on, and adopt
+    /// the checkpoints among them.
+    fn converge(&mut self) {
+        let Some(c) = self.pending.front() else { return };
+        let (from, g) = (c.line, c.run);
+        let mut r = from;
+        while let Some(Some(line)) = self.lines.get_mut(r) {
+            if line.run != g {
+                break;
+            }
+            line.fresh = true;
+            r += 1;
+        }
+        // A checkpoint at `r` is exact too: it is the state after line `r - 1`.
+        while let Some(c) = self.pending.pop_front_if(|c| c.line <= r) {
+            if c.run == g {
+                self.cps.push(c);
             }
         }
     }
@@ -511,6 +648,14 @@ text"#;
                     splice(&mut rope, at, 0, SNIPPETS[rng.below(SNIPPETS.len())])
                 };
                 hl.edited(span.0, span.1, span.2);
+                // Background work that stops part-way, as it does between frames.
+                if rng.below(3) == 0 {
+                    let mut left = 1 + rng.below(4);
+                    hl.work_until(&syn, path, &rope, &mut || {
+                        left -= 1;
+                        left == 0
+                    });
+                }
                 // Typing: a few more keys on the same line, each repainting the viewport.
                 let n = rope.len_lines();
                 let a = rng.below(n);
@@ -593,5 +738,91 @@ text"#;
         let n = rope.len_lines();
         assert_eq!(hl.get(&syn, path, &rope, vp.start, vp.end), HlCache::new().get(&syn, path, &rope, vp.start, vp.end));
         assert_eq!(hl.get(&syn, path, &rope, n - 40, n), HlCache::new().get(&syn, path, &rope, n - 40, n));
+    }
+
+    /// Highlight `rope` completely, the way background work leaves an open file.
+    fn settled(syn: &Syntax, path: &Path, rope: &Rope) -> HlCache {
+        let mut hl = HlCache::new();
+        while hl.work(syn, path, rope, Duration::from_secs(5)) {}
+        hl
+    }
+
+    /// Lines background work parses before every line is exact again.
+    fn settle(hl: &mut HlCache, syn: &Syntax, path: &Path, rope: &Rope) -> u64 {
+        let before = hl.highlighted;
+        while hl.work(syn, path, rope, Duration::from_secs(5)) {}
+        let n = rope.len_lines();
+        assert_eq!(hl.get(syn, path, rope, 0, n), HlCache::new().get(syn, path, rope, 0, n), "not exact after work");
+        hl.highlighted - before
+    }
+
+    #[test]
+    fn background_work_stops_where_an_edit_stops_mattering() {
+        let syn = syn();
+        let path = Path::new("t.rs");
+        let mut rope = Rope::from_str(&SRC.repeat(400));
+        let n = rope.len_lines();
+        let mid = n / 2;
+        let mut hl = settled(&syn, path, &rope);
+
+        // Typing on one line: the walk from the edit soon meets a checkpoint
+        // whose parser state it matches, and the rest of the file is reused.
+        for c in "let y = 2;".chars() {
+            let at = rope.line_to_char(mid) + 4;
+            let span = splice(&mut rope, at, 0, &c.to_string());
+            hl.edited(span.0, span.1, span.2);
+            hl.get(&syn, path, &rope, mid - 20, mid + 20);
+            let walked = settle(&mut hl, &syn, path, &rope);
+            assert!(walked <= 3 * CHUNK as u64, "typing {c:?} cost {walked} lines of background work");
+        }
+
+        // Enter moves everything below down a line; checkpoints move with it.
+        let at = rope.line_to_char(mid);
+        let span = splice(&mut rope, at, 0, "\n");
+        hl.edited(span.0, span.1, span.2);
+        let walked = settle(&mut hl, &syn, path, &rope);
+        assert!(walked <= 3 * CHUNK as u64, "Enter cost {walked} lines");
+
+        // Deleting a few lines moves them up.
+        let (at, to) = (rope.line_to_char(mid + 3), rope.line_to_char(mid + 7));
+        let span = splice(&mut rope, at, to - at, "");
+        hl.edited(span.0, span.1, span.2);
+        let walked = settle(&mut hl, &syn, path, &rope);
+        assert!(walked <= 3 * CHUNK as u64, "deleting lines cost {walked} lines");
+
+        // An unclosed raw string changes everything below it: no reuse, and
+        // the result is still exact (`settle` checks).
+        let at = rope.line_to_char(mid);
+        let span = splice(&mut rope, at, 0, "r###\"");
+        hl.edited(span.0, span.1, span.2);
+        let walked = settle(&mut hl, &syn, path, &rope);
+        assert!(walked as usize >= rope.len_lines() - mid - CHUNK, "only {walked} lines re-parsed below an open string");
+        let span = splice(&mut rope, at, 5, "");
+        hl.edited(span.0, span.1, span.2);
+        settle(&mut hl, &syn, path, &rope);
+    }
+
+    #[test]
+    fn reuse_survives_work_interrupted_by_more_edits() {
+        // Edits that land while background work is part-way through the
+        // previous one: each walk only revives lines from its own kind.
+        let syn = syn();
+        let path = Path::new("t.rs");
+        let mut rope = Rope::from_str(&SRC.repeat(200));
+        let mut hl = settled(&syn, path, &rope);
+        let n = rope.len_lines();
+        for (i, (line, text)) in [(n / 3, "/*"), (n / 2, "x"), (n / 3, "*/"), (n / 4, "\"\n"), (n / 4, "\""), (n / 2 + 5, "\n\n")].into_iter().enumerate() {
+            let at = rope.line_to_char(line) + 1;
+            let span = splice(&mut rope, at, 0, text);
+            hl.edited(span.0, span.1, span.2);
+            let mut left = 1 + i;
+            hl.work_until(&syn, path, &rope, &mut || {
+                left -= 1;
+                left == 0
+            });
+            let vp = line.saturating_sub(10)..line + 30;
+            assert_eq!(hl.get(&syn, path, &rope, vp.start, vp.end), HlCache::new().get(&syn, path, &rope, vp.start, vp.end), "edit {i}");
+        }
+        settle(&mut hl, &syn, path, &rope);
     }
 }
