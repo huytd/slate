@@ -649,7 +649,7 @@ impl Search {
         } else if self.results.is_empty() {
             ("No results found.".to_string(), th_after.faint)
         } else {
-            (format!("{}{} matches in {} files", nmatches, if self.truncated { "+" } else { "" }, nfiles), th_after.faint)
+            (search_summary(nmatches, self.truncated, nfiles), th_after.faint)
         };
 
         let app_s = app.clone();
@@ -736,4 +736,22 @@ impl Search {
         }
     }
 
+}
+
+/// "1 match in 1 file", "12+ matches in 3 files".
+fn search_summary(matches: usize, truncated: bool, files: usize) -> String {
+    let (m, f) = (if matches == 1 && !truncated { "match" } else { "matches" }, if files == 1 { "file" } else { "files" });
+    format!("{matches}{} {m} in {files} {f}", if truncated { "+" } else { "" })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn search_summary_counts_read_naturally() {
+        use super::search_summary;
+        assert_eq!(search_summary(1, false, 1), "1 match in 1 file");
+        assert_eq!(search_summary(2, false, 1), "2 matches in 1 file");
+        assert_eq!(search_summary(1, true, 1), "1+ matches in 1 file");
+        assert_eq!(search_summary(40, false, 3), "40 matches in 3 files");
+    }
 }

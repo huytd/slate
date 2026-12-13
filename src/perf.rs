@@ -246,6 +246,10 @@ fn perf_doc() {
 
     let mut doc = Doc::open(&huge, "huge.rs".into());
     bench("doc.find_all.huge", 5, || find_all(&doc.rope, "self", false, 100_000).len());
+    bench("doc.find_all_case.huge", 5, || find_all(&doc.rope, "self", true, 100_000).len());
+    // The find bar's per-frame search (limit 20k) for a word that is not
+    // there: the whole file is scanned. Runs again on every edit while the bar is open.
+    bench("doc.find_all_rare.huge", 5, || find_all(&doc.rope, "zq_not_here", false, 20_000).len());
     bench("doc.symbols_rescan.huge", 3, || {
         doc.type_char('x');
         doc.symbols().len()
