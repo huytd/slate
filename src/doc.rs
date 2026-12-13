@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use ropey::Rope;
+use memchr::memmem;
+use ropey::{Rope, RopeSlice};
 
 use crate::syntax::HlCache;
 
@@ -994,34 +995,165 @@ impl Doc {
     }
 }
 
-/// Case-(in)sensitive literal search across the rope. Returns char ranges.
+/// Case-(in)sensitive literal search across the rope, line by line (a match
+/// never spans lines). Returns non-overlapping char ranges, at most `limit`.
 pub fn find_all(rope: &Rope, needle: &str, case: bool, limit: usize) -> Vec<(usize, usize)> {
-    if needle.is_empty() {
+    find_all_in_blocks(rope.slice(..), needle, case, limit, 1 << 16)
+}
+
+/// The find bar's matches (at most `limit`) and the index of the first one at
+/// or after char `from`. If the list from the top of the file is cut off
+/// before `from`, it starts at `from`'s line instead, so the next match after
+/// the caret is always in it when there is one.
+pub fn find_matches(rope: &Rope, needle: &str, case: bool, from: usize, limit: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut hits = find_all(rope, needle, case, limit);
+    let mut next = hits.iter().position(|&(a, _)| a >= from);
+    if next.is_none() && hits.len() == limit {
+        let start = rope.line_to_char(rope.char_to_line(from.min(rope.len_chars())));
+        hits = find_all_in_blocks(rope.slice(start..), needle, case, limit, 1 << 16);
+        hits.iter_mut().for_each(|h| *h = (h.0 + start, h.1 + start));
+        next = hits.iter().position(|&(a, _)| a >= from);
+    }
+    (hits, next.unwrap_or(0))
+}
+
+/// Line breaks as ropey counts them.
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// `find_all`, searching the text in blocks of about `block` bytes. A needle
+/// without line breaks cannot match across lines, so the whole text can be
+/// searched as bytes: exact for a case-sensitive search, and for an ASCII
+/// needle searched case-insensitively, except where the text has one of the
+/// two non-ASCII chars whose lowercase is an ASCII letter (K KELVIN SIGN → k,
+/// İ → i). Everything else goes line by line (`find_by_line`).
+fn find_all_in_blocks(rope: RopeSlice, needle: &str, case: bool, limit: usize, block: usize) -> Vec<(usize, usize)> {
+    if needle.is_empty() || limit == 0 {
         return vec![];
     }
-    let n: Vec<char> = if case { needle.chars().collect() } else { needle.chars().flat_map(char::to_lowercase).collect() };
+    if needle.chars().any(is_line_break) || (!case && !needle.is_ascii()) {
+        return find_by_line(rope, needle, case, limit);
+    }
+    let pat: Vec<u8> = if case { needle.as_bytes().to_vec() } else { needle.bytes().map(|b| b.to_ascii_lowercase()).collect() };
+    let risky = !case && pat.iter().any(|&b| b == b'k' || b == b'i');
+    let (finder, pat_chars) = (memmem::Finder::new(&pat), needle.chars().count());
     let mut out = vec![];
-    for (li, line) in rope.lines().enumerate() {
-        let base = rope.line_to_char(li);
-        let hay: Vec<char> = line.chars().collect();
-        let hay_cmp: Vec<char> = if case { hay.clone() } else { hay.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect() };
-        if hay_cmp.len() < n.len() {
-            continue;
+    let mut chunks = rope.chunks();
+    // `buf` holds the text from char `buf_char0` on: the unsearched tail of
+    // the last block (shorter than the needle) plus the next block.
+    let (mut buf, mut buf_char0) = (Vec::with_capacity(block + pat.len()), 0);
+    loop {
+        let fresh = buf.len();
+        let mut more = true;
+        while buf.len() < block.max(fresh + 1) {
+            match chunks.next() {
+                Some(c) => buf.extend_from_slice(c.as_bytes()),
+                None => {
+                    more = false;
+                    break;
+                }
+            }
         }
-        let mut i = 0;
-        while i + n.len() <= hay_cmp.len() {
-            if hay_cmp[i..i + n.len()] == n[..] {
-                out.push((base + i, base + i + n.len()));
+        if risky && ["\u{212A}", "\u{130}"].iter().any(|c| memmem::find(&buf[fresh..], c.as_bytes()).is_some()) {
+            return find_by_line(rope, needle, case, limit);
+        }
+        if !case {
+            buf[fresh..].make_ascii_lowercase();
+        }
+        // Char offset of byte `counted`, advanced as matches are found.
+        let (mut at, mut counted, mut chars) = (0, 0, buf_char0);
+        while let Some(i) = finder.find(&buf[at..]) {
+            let b = at + i;
+            chars += count_chars(&buf[counted..b]);
+            counted = b;
+            out.push((chars, chars + pat_chars));
+            if out.len() >= limit {
+                return out;
+            }
+            at = b + pat.len();
+        }
+        if !more {
+            return out;
+        }
+        let keep = at.max(buf.len() - (pat.len() - 1).min(buf.len()));
+        buf_char0 = chars + count_chars(&buf[counted..keep]);
+        buf.drain(..keep);
+    }
+}
+
+/// Chars in a run of UTF-8 bytes (the bytes that start one), which adds up
+/// correctly even when the run splits a char.
+fn count_chars(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| (b as i8) >= -0x40).count()
+}
+
+/// `find_all` one line at a time, for needles the block search cannot take.
+fn find_by_line(rope: RopeSlice, needle: &str, case: bool, limit: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let lower: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let pat: &[u8] = if case { needle.as_bytes() } else { &lower };
+    let finder = memmem::Finder::new(pat);
+    let pat_chars = needle.chars().count();
+    let folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    let (mut joined, mut hay_lower) = (String::new(), Vec::new());
+    let mut base = 0;
+    for line in rope.lines() {
+        let n_chars = line.len_chars();
+        let text = match line.as_str() {
+            Some(s) => s,
+            None => {
+                joined.clear();
+                line.chunks().for_each(|c| joined.push_str(c));
+                &joined
+            }
+        };
+        let ascii = text.len() == n_chars;
+        if case || (ascii && needle.is_ascii()) {
+            let hay = if case {
+                text.as_bytes()
+            } else {
+                hay_lower.clear();
+                hay_lower.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
+                &hay_lower[..]
+            };
+            let (mut at, mut counted, mut chars) = (0, 0, 0);
+            while let Some(i) = finder.find(&hay[at..]) {
+                let b = at + i;
+                chars += count_chars(&hay[counted..b]);
+                counted = b;
+                out.push((base + chars, base + chars + pat_chars));
                 if out.len() >= limit {
                     return out;
                 }
-                i += n.len();
-            } else {
-                i += 1;
+                at = b + pat.len();
             }
+        } else if find_in_line_folded(text, &folded, base, limit, &mut out) {
+            return out;
         }
+        base += n_chars;
     }
     out
+}
+
+/// Case-insensitive search of one line for `needle` (already lowercased),
+/// comparing each haystack char's first lowercase char. Appends to `out`;
+/// true once it holds `limit` matches.
+fn find_in_line_folded(line: &str, needle: &[char], base: usize, limit: usize, out: &mut Vec<(usize, usize)>) -> bool {
+    let hay: Vec<char> = line.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle[..] {
+            out.push((base + i, base + i + needle.len()));
+            if out.len() >= limit {
+                return true;
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1097,6 +1229,88 @@ mod tests {
         assert_eq!(d.word_left(11), 4);
         assert_eq!(d.word_string_at(6).as_deref(), Some("foo_bar"));
         assert_eq!(find_all(&d.rope, "BA", false, 10), vec![(8, 10), (14, 16)]);
+    }
+
+    /// `find_all` as it was before the byte search: the reference semantics.
+    fn find_all_reference(rope: &Rope, needle: &str, case: bool, limit: usize) -> Vec<(usize, usize)> {
+        if needle.is_empty() {
+            return vec![];
+        }
+        let n: Vec<char> = if case { needle.chars().collect() } else { needle.chars().flat_map(char::to_lowercase).collect() };
+        let mut out = vec![];
+        for (li, line) in rope.lines().enumerate() {
+            let base = rope.line_to_char(li);
+            let hay: Vec<char> = line.chars().collect();
+            let hay_cmp: Vec<char> = if case { hay.clone() } else { hay.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect() };
+            let mut i = 0;
+            while i + n.len() <= hay_cmp.len() {
+                if hay_cmp[i..i + n.len()] == n[..] {
+                    out.push((base + i, base + i + n.len()));
+                    if out.len() >= limit {
+                        return out;
+                    }
+                    i += n.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn find_all_matches_the_reference_on_mixed_text() {
+        // ASCII and not, case variants that fold oddly (Kelvin sign K → k,
+        // İ → i + dot), CRLF, a needle with a newline, lines long enough to
+        // span rope chunks, and limits.
+        const PIECES: &[&str] = &["self", "Self", "SELF", "x", "aaa", "ab", "\u{212A}ey", "key", "\u{130}d", "id", "é", "É", "日本", "🦀", " ", "\n", "\r\n", "sel", "f"];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..60 {
+            let pieces = if round % 10 == 0 { 3000 } else { 200 };
+            // Odd rounds leave out K and İ, so ASCII needles with k or i take the block search too.
+            let text: String = (0..pieces)
+                .map(|_| PIECES[next(PIECES.len())])
+                .filter(|p| round % 2 == 0 || !p.contains(['\u{212A}', '\u{130}']))
+                .collect();
+            let rope = Rope::from_str(&text);
+            for needle in ["self", "SeLf", "aa", "a", "key", "KEY", "id", "ID", "é", "É", "日本", "🦀x", "f\n", "s", "elf s"] {
+                for case in [true, false] {
+                    for limit in [usize::MAX, 3] {
+                        let want = find_all_reference(&rope, needle, case, limit);
+                        // Tiny blocks put block edges inside matches and chars.
+                        for block in [1 << 16, 7, 1] {
+                            assert_eq!(
+                                find_all_in_blocks(rope.slice(..), needle, case, limit, block),
+                                want,
+                                "round {round}, needle {needle:?}, case {case}, limit {limit}, block {block}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_bar_has_the_next_match_after_the_caret_even_when_cut_off() {
+        let rope = Rope::from_str(&"x x x\n".repeat(50));
+        // The caret on line 40: the first 6 matches are all above it.
+        let from = rope.line_to_char(40) + 1;
+        let (hits, cur) = find_matches(&rope, "x", true, from, 6);
+        assert_eq!(hits.len(), 6);
+        assert_eq!(hits[cur], (from + 1, from + 2), "next match after the caret");
+        assert!(hits.iter().all(|h| h.0 >= rope.line_to_char(40)));
+        // Not cut off: the whole list, from the top.
+        let (hits, cur) = find_matches(&rope, "x", true, from, 1000);
+        assert_eq!((hits.len(), hits[cur]), (150, (from + 1, from + 2)));
+        // Past the last match: wrap to the first.
+        assert_eq!(find_matches(&rope, "x", true, rope.len_chars(), 6).1, 0);
     }
 
     #[test]

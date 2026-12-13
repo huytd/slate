@@ -4,6 +4,61 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 6: find in file works, and keeps up in huge files
+
+Proof: [`proof/round-6/`](proof/round-6/).
+
+**Problem.** Find in file (Ctrl+F / ⌘F) showed "No results" for any query.
+The query lives in the find bar's text input, but nothing copied it into
+`doc.find.query`, which is what the editor searches for. The smoke test only
+checked that the separate project search did not crash, so nobody noticed.
+Closing the bar with Escape also left nothing focused, so typing afterwards
+went nowhere. And had find worked, it would have stalled the 125k-line file:
+`find_all` runs in paint after every edit and every query key, and took
+~125 ms there (B10). It allocated a `Vec<char>` for every line.
+
+**Change.**
+- The input's `Changed` event stores the query. Closing the bar returns focus
+  to the text.
+- The match list stops at 20,000. While typing a query, a prefix like "c"
+  filled it with matches above the caret, so find jumped to the top of the
+  file. If the list is cut off before the caret, it now starts at the caret's
+  line (`find_matches`).
+- Project search says "1 match in 1 file", not "1 matches in 1 files".
+- `find_all` searches the text as bytes with `memchr::memmem`, in 64 KB
+  blocks. That is exact whenever the needle has no line break (a match
+  cannot span lines), for case-sensitive search, and for an ASCII needle
+  searched case-insensitively. The one exception is text containing the two
+  non-ASCII chars whose lowercase is an ASCII letter (K KELVIN SIGN, İ).
+  Everything else goes line by line, still without per-line allocation
+  except for those lines.
+
+**Tests.**
+- New smoke step "find in file": find `def mount`, Escape, type a marker; the
+  marker must land on that line. It fails on the old build and passes now.
+- `find_matches` keeps the next match after the caret when the list is cut
+  off; the search summary's plurals.
+- `find_all` is checked against the old implementation (kept in the test as
+  the reference) on random mixed text: ASCII, accents, CJK, emoji, CRLF, the
+  two odd-folding chars, needles with a newline, limits, and block sizes down
+  to 1 byte so block edges fall inside matches and chars. Three mutations
+  were checked to fail it: byte offsets used as char offsets, the K/İ
+  guard removed, and no carry between blocks.
+
+**Results.** `perf-ab.sh` against the benchmark commit (find already fixed,
+old `find_all`), 5 interleaved runs a side:
+
+| Metric | Before | After |
+|---|---:|---:|
+| `app.find_latency.huge` (typing with the find bar open) | 256 ms | 97 ms |
+| `doc.find_all.huge` | 121 ms | 4.8 ms |
+| `doc.find_all_rare.huge` (whole-file scan) | 115 ms | 4.0 ms |
+
+Typing with the bar open now costs what it does with the bar closed
+(`app.key_latency.huge` ≈ 100 ms). One flag on untouched code:
+`palette.fuzzy_files_typing` +6% (0.70 → 0.74 ms); the binary's layout
+changed, the matcher did not.
+
 ## Round 5: highlighting stops where an edit stops mattering
 
 Proof: [`proof/round-5/`](proof/round-5/).
@@ -224,5 +279,5 @@ Candidates found while working. Pick from here, and add to it.
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
-| B10 | perf | With the find bar open, `find_all` runs on the UI thread in paint after every edit and query key: ~125 ms a frame in the 125k-line file (allocates a `Vec<char>` per line). | `doc.find_all.huge`; editor.rs prepaint |
+| B11 | test | Smoke steps for find in files and the changes panel only check that nothing crashed; round 6 found find in file silently broken. Check results (a hit count, a diff line) instead. | round 6 |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |

@@ -19,7 +19,7 @@ use gpui::{
 
 use ropey::Rope;
 
-use crate::doc::{Doc, FindBar, Reveal, find_all};
+use crate::doc::{Doc, FindBar, Reveal, find_all, find_matches};
 use crate::input::{InputEvent, TextInput};
 use crate::symbols::line_comment;
 use crate::syntax::{Probe, Syntax};
@@ -837,9 +837,8 @@ impl EditorView {
             let key = (doc.version, f.query.clone(), f.case);
             if f.key != key {
                 let query_changed = f.key.1 != key.1 || f.key.2 != key.2;
-                f.matches = find_all(&doc.rope, &f.query, f.case, 20_000);
+                (f.matches, f.current) = find_matches(&doc.rope, &f.query, f.case, from, 20_000);
                 f.key = key;
-                f.current = f.matches.iter().position(|&(a, _)| a >= from).unwrap_or(0);
                 if query_changed {
                     jump_to = f.matches.get(f.current).copied();
                 }
