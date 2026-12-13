@@ -4,9 +4,9 @@
 #   app.startup_to_window      exec -> window mapped (ms)
 #   app.rss_after_open         resident memory once the workspace is indexed (MB)
 #   app.idle_cpu               CPU use while idle on the welcome page after indexing (%)
-#   app.keystroke_cpu.small    CPU per typed key, ~800-line file (ms/key)
-#   app.keystroke_cpu.huge     CPU per typed key, 125k-line file (ms/key)
-# CPU numbers include software rendering (lavapipe), so they overstate real
+#   app.key_latency.small      key press -> pixels on screen, ~800-line file (ms)
+#   app.key_latency.huge       key press -> pixels on screen, 125k-line file (ms)
+# Rendering is software Vulkan (lavapipe), so absolute numbers overstate real
 # hardware costs, but they move with the app's own per-frame work.
 #
 #   scripts/dev/gui-metrics.sh [--bin target/release/slate] [--runs 3]
@@ -38,17 +38,14 @@ print(f'PERF {{"name":"{name}","median":{vals[len(vals)//2]:.4f},"min":{vals[0]:
 PY
 }
 
-# type_cost FILE_QUERY LINE: open a file via Ctrl+P, go to LINE, type a line;
-# prints CPU ms per key.
-type_cost() {
+PY=${SLATE_DEV_CACHE:-$HOME/.cache/slate-dev}/py/bin/python
+
+# key_latency FILE_QUERY LINE: open a file via Ctrl+P, go to LINE, then time
+# isolated key presses until they show up on screen; prints the median (ms).
+key_latency() {
   xdotool key ctrl+p; sleep 1; xdotool type --delay 30 "$1"; sleep 1; xdotool key Return; sleep 3
   xdotool key ctrl+g; sleep 0.5; xdotool type "$2"; xdotool key Return; sleep 2
-  local c0 c1 keys="let typed_by_metrics = 42; // 0123456789"
-  c0=$(cpu_ms "$SLATE_PID")
-  xdotool type --delay 50 "$keys"
-  sleep 1
-  c1=$(cpu_ms "$SLATE_PID")
-  awk -v a="$c0" -v b="$c1" -v n="${#keys}" 'BEGIN { printf "%.3f", (b - a) / n }'
+  "$PY" "$HERE/keylatency.py" "$SLATE_WIN" --keys 12 --gap 0.6 | awk '/^median/ { print $2 }'
 }
 
 startup=(); rss=(); idle=(); small=(); huge=()
@@ -60,13 +57,13 @@ for i in $(seq "$RUNS"); do
   rss+=("$(rss_mb "$SLATE_PID")")
   c0=$(cpu_ms "$SLATE_PID"); sleep 5; c1=$(cpu_ms "$SLATE_PID")
   idle+=("$(awk -v a="$c0" -v b="$c1" 'BEGIN { printf "%.2f", (b - a) / 50 }')")
-  small+=("$(type_cost sessions.py 400)")
-  huge+=("$(type_cost huge.rs 60000)")
+  small+=("$(key_latency sessions.py 400)")
+  huge+=("$(key_latency huge.rs 60000)")
   alive || { echo "app died during run $i" >&2; cat "$WORK/app.log" >&2; exit 1; }
   stop_slate
 done
 emit app.startup_to_window ms "${startup[@]}"
 emit app.rss_after_open MB "${rss[@]}"
 emit app.idle_cpu pct "${idle[@]}"
-emit app.keystroke_cpu.small ms "${small[@]}"
-emit app.keystroke_cpu.huge ms "${huge[@]}"
+emit app.key_latency.small ms "${small[@]}"
+emit app.key_latency.huge ms "${huge[@]}"

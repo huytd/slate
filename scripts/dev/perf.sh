@@ -32,10 +32,10 @@ echo "[perf] corpus: $CORPUS" >&2
 echo "[perf] building release binary and benchmarks" >&2
 cargo build --release --quiet
 SLATE_PERF_CORPUS=$CORPUS cargo test --release --quiet --bin slate perf_ -- --ignored --nocapture --test-threads=1 \
-  | tee /dev/stderr | grep '^PERF ' >> "$RAW"
+  | tee /dev/stderr | grep -o 'PERF {.*}' >> "$RAW"
 if [ $GUI = 1 ]; then
   echo "[perf] app-level metrics ($RUNS launches)" >&2
-  "$HERE/gui-metrics.sh" --bin target/release/slate --runs "$RUNS" | tee /dev/stderr | grep '^PERF ' >> "$RAW"
+  "$HERE/gui-metrics.sh" --bin target/release/slate --runs "$RUNS" | tee /dev/stderr | grep -o 'PERF {.*}' >> "$RAW"
 fi
 
 python3 - "$RAW" "target/perf/$LABEL.json" "$LABEL" <<'PY'

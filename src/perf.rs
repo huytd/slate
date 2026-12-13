@@ -128,9 +128,9 @@ fn perf_workspace() {
 
     // ⌘⇧F: ripgrep + JSON parsing + context blocks.
     let o = SearchOpts { regex: false, case: false, word: false };
-    let (hits, _) = symbols::search(&root, "window", &o, 5000).unwrap();
+    let (hits, _) = symbols::search(&root, "window", &o, 20_000).unwrap();
     info("search.window.hits", hits.len());
-    bench("search.project_common_word", 10, || symbols::search(&root, "window", &o, 5000).unwrap().0.len());
+    bench("search.project_common_word", 10, || symbols::search(&root, "window", &o, 20_000).unwrap().0.len());
 }
 
 // ---------------------------------------------------------------------------

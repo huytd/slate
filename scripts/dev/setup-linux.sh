@@ -118,4 +118,11 @@ PY
   log "built $LIBDIR/libghostty-vt.a"
 fi
 
+# 4. python tools for GUI measurement (keylatency.py) --------------------------
+if [ ! -x "$CACHE/py/bin/python" ] || ! "$CACHE/py/bin/python" -c "import Xlib" 2>/dev/null; then
+  log "python venv with python-xlib"
+  python3 -m venv "$CACHE/py"
+  "$CACHE/py/bin/pip" install -q python-xlib
+fi
+
 log "done. Next: source scripts/dev/env.sh && cargo test"
