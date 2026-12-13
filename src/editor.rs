@@ -1,7 +1,8 @@
 //! The code editor: a custom GPUI element drawing only visible lines (syntax colours,
 //! bracket pairs, indent guides, find highlights, minimap, scrollbar), with keyboard/mouse
 //! editing delegated to `Doc`. Input goes through `EntityInputHandler` (IME-safe); motions
-//! and commands are actions bound in the `SlateEditor` key context.
+//! and commands are actions bound in the `SlateEditor` key context (but not inside its
+//! find bar, which has its own `FindBar` context).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -114,6 +115,9 @@ actions!(
         EdCopy,
         EdCut,
         EdPaste,
+        FindNextField,
+        FindPrevField,
+        FindPrevMatch,
     ]
 );
 
@@ -1792,7 +1796,26 @@ fn find_bar(entity: Entity<EditorView>, q: Entity<TextInput>, r: Entity<TextInpu
         })
     };
 
+    // Its own key context: the editor's bindings are off in here (see
+    // `keymap`), so keys typed in the find bar never edit the document.
+    let switch_field = {
+        let (q, r) = (q.clone(), r.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let to = if q.focus_handle(cx).is_focused(window) { &r } else { &q };
+            if show_replace {
+                window.focus(&to.focus_handle(cx), cx);
+            }
+        }
+    };
+    let switch_back = switch_field.clone();
+    let e_prev = entity.clone();
     let mut bar = div()
+        .key_context("FindBar")
+        .on_action(move |_: &FindNextField, window, cx| switch_field(window, cx))
+        .on_action(move |_: &FindPrevField, window, cx| switch_back(window, cx))
+        .on_action(move |_: &FindPrevMatch, _, cx| {
+            let _ = e_prev.update(cx, |v, cx| v.find_step(-1, cx));
+        })
         .absolute()
         .top(px(0.))
         .right(px(8.))

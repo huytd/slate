@@ -104,6 +104,15 @@ key Escape; settle; key Left; typ "#FIND"; key ctrl+s; settle
 check "find in file" 05b-find.png "marker landed on 'def mount'" \
   bash -c "grep -q '#FINDdef mount' '$FX/requests/sessions.py'"
 
+# 4c. Find and replace (Ctrl+Alt+F): Tab moves to the Replace field, Enter
+# replaces the current match. Exactly one line may change: keys typed in the
+# bar must never reach the document.
+cp "$FX/requests/sessions.py" "$OUT/before-replace.py"
+key ctrl+alt+f; settle; typ "OrderedDict"; key Tab; typ "ODICT"; settle; shot "$OUT/05c-replace.png"
+key Return; settle 0.5; key Escape; settle 0.5; key ctrl+s; settle
+check "find and replace" 05c-replace.png "one line changed, OrderedDict → ODICT" \
+  bash -c "d=\$(diff '$OUT/before-replace.py' '$FX/requests/sessions.py'); [ \$(grep -c '^>' <<<\"\$d\") = 1 ] && grep '^>' <<<\"\$d\" | grep -q ODICT && grep '^<' <<<\"\$d\" | grep -q OrderedDict"
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle
@@ -115,8 +124,11 @@ check "edit + save 125k-line file" 06-large-file.png "line 100000 starts with ma
 # 6. Find in files (Ctrl+Shift+F)
 key ctrl+shift+f; settle; typ "def merge_setting"; settle 2
 shot "$OUT/07-find-in-files.png"
-check "find in files" 07-find-in-files.png "no crash; see screenshot" true
-key Escape; settle 0.5
+# Clicking the hit opens sessions.py with the caret on the match.
+xdotool mousemove 400 220 click 1; settle 1.5
+typ "#FIF"; key ctrl+s; settle
+check "find in files" 07-find-in-files.png "1 hit; clicking it lands on 'def merge_setting'" \
+  bash -c "grep -q '#FIF.*merge_setting\|merge_setting.*#FIF' '$FX/requests/sessions.py'"
 
 # 7. Terminal (Ctrl+`)
 key ctrl+grave; settle 2.5
@@ -126,9 +138,14 @@ check "terminal runs a command" 08-terminal.png "terminal-ok.txt written in work
   bash -c "grep -q smoke-ok '$FX/terminal-ok.txt' 2>/dev/null"
 
 # 8. Changes / review (Ctrl+Shift+G)
+# Clicking a changed file opens its diff (editable, so keys type into it);
+# the toolbar's ✓ marks it viewed, which is persisted under .git.
 key ctrl+shift+g; settle 2
 shot "$OUT/09-changes.png"
-check "changes panel" 09-changes.png "no crash; see screenshot" true
+xdotool mousemove 1290 159 click 1; settle 1.5; shot "$OUT/10-diff.png"
+xdotool mousemove 1127 90 click 1; settle
+check "changes panel → diff → viewed" 10-diff.png "sessions.py marked viewed in .git/git-review" \
+  bash -c "grep -q 'requests/sessions.py' '$FX/.git/git-review/viewed.json' 2>/dev/null"
 
 ERRS=$(log_errors "$OUT/app.log")
 check "no errors logged" "" "$(echo "$ERRS" | grep -c . || true) error lines" test -z "$ERRS"
