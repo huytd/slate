@@ -430,6 +430,8 @@ const PILL_TOP: f32 = 0.0;
 const PILL_H: f32 = 24.0;
 const GAP: f32 = 6.0;
 const TRAFFIC_W: f32 = if MAC { 72.0 } else { 4.0 };
+/// A terminal tab shows a busy dot for this long after its last output.
+const TERM_BUSY_FOR: Duration = Duration::from_millis(1200);
 const NAV_BTNS_W: f32 = 52.0;
 const FOOTER_H: f32 = 26.0;
 /// Width of the navigator's icon rail (view switchers + bottom actions).
@@ -582,6 +584,8 @@ pub struct AppView {
     last_layout: String,
     last_save_check: Instant,
     last_disk_check: Instant,
+    /// Terminals whose tab shows the busy dot, as of the last tick.
+    busy_terms: Vec<u32>,
     last_focus_refresh: Instant,
     last_files_reload: Instant,
     confirm_close: Option<PathBuf>,
@@ -712,6 +716,7 @@ impl AppView {
             last_layout: String::new(),
             last_save_check: Instant::now(),
             last_disk_check: Instant::now(),
+            busy_terms: vec![],
             last_focus_refresh: Instant::now(),
             last_files_reload: Instant::now(),
             confirm_close: None,
@@ -959,7 +964,24 @@ impl AppView {
             }
             for r in reloaded {
                 self.set_status(format!("Reloaded {r} (changed on disk)"));
+                changed = true;
             }
+        }
+        // Time-driven UI: repaint only while it is changing. The toast fades
+        // out over its last half second; a terminal tab's busy dot goes out
+        // 1.2 s after the last output.
+        if self.status.as_ref().is_some_and(|(_, t)| (3.4..4.2).contains(&t.elapsed().as_secs_f32())) {
+            changed = true;
+        }
+        let mut busy: Vec<u32> = self
+            .terms
+            .iter()
+            .filter(|(_, e)| e.read(cx).pane.last_activity.is_some_and(|t| t.elapsed() < TERM_BUSY_FOR))
+            .map(|(&n, _)| n)
+            .collect();
+        busy.sort_unstable();
+        if busy != self.busy_terms {
+            self.busy_terms = busy;
             changed = true;
         }
         // outline cache for the active doc
@@ -2356,7 +2378,7 @@ impl AppView {
                             p.title.clone(),
                             p.exited,
                             p.bell_unseen,
-                            p.last_activity.is_some_and(|t| t.elapsed() < Duration::from_millis(1200)),
+                            p.last_activity.is_some_and(|t| t.elapsed() < TERM_BUSY_FOR),
                         )
                     })
                     .unwrap_or_default();

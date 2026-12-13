@@ -60,10 +60,17 @@ if [ $VIDEO = 1 ]; then
   settle 0.5
 fi
 
+# Debug-level frame trace: lets the idle step count re-renders.
+export RUST_LOG=${RUST_LOG:-warn,slate::frame=debug}
 launch_slate "$BIN" "$FX" "$OUT/app.log" || { record fail "launch" "" "no window"; }
 settle 3
 shot "$OUT/01-launch.png"
 check "launch (window mapped)" 01-launch.png "${STARTUP_MS}ms to window" true
+
+# 0. Idle: nothing is changing, so nothing should re-render.
+settle 1; n0=$(wc -l <"$OUT/app.log"); settle 3
+IDLE_RENDERS=$(tail -n +"$((n0 + 1))" "$OUT/app.log" | grep -c "app render" || true)
+check "idle: no re-renders" "" "$IDLE_RENDERS renders in 3 s on the welcome page" test "$IDLE_RENDERS" -le 1
 
 # 1. Go to file (Ctrl+P) and edit + save
 key ctrl+p; settle; typ "sessions"; settle; shot "$OUT/02-goto-file.png"; key Return; settle 1.5
