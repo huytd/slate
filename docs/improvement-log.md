@@ -4,6 +4,42 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 7: the find bar keeps its keys; smoke checks check results
+
+Proof: [`proof/round-7/`](proof/round-7/).
+
+**Problem.** A UI audit (every editor command driven with xdotool, checked by
+its effect on disk) found that in find and replace (Ctrl+Alt+F), Tab indented
+the document instead of moving to the Replace field. Focus stayed in Find, so
+the replacement text was appended to the query. It was not just Tab: every
+editor binding that the text input did not also claim (Up/Down, PageUp/Down,
+Alt+Up/Down, Ctrl+/, Ctrl+Shift+K, Ctrl+Enter, Shift+Tab, …) edited the
+document from the find bar, because the editor's `SlateEditor` key context
+encloses the bar. Separately (B11), the smoke steps for find in files and the
+changes panel passed as long as the app had not crashed.
+
+**Change.**
+- The find bar has its own key context, `FindBar`; editor bindings are
+  limited to `SlateEditor && !FindBar`. In the bar, Tab / Shift+Tab switch
+  between Find and Replace and Shift+Enter goes to the previous match.
+- Smoke: a new find-and-replace step (exactly one line may change, from the
+  query to the replacement); find in files clicks the hit and checks a typed
+  marker lands on the matched line; the changes panel opens a file's diff and
+  checks that its ✓ is persisted to `.git/git-review/viewed.json`.
+
+**Tests.**
+- `editor_keys_do_not_reach_the_document_from_the_find_bar` runs every editor
+  binding through GPUI's own context matching (`depth_of`): each fires in the
+  editor, none from the find bar's inputs; Tab, Shift+Tab and Shift+Enter do
+  fire there. A first version evaluated each prefix of the context stack on
+  its own, which is not what GPUI does (`!FindBar` is checked against the whole
+  stack), and failed on code that works.
+- The find-and-replace smoke step fails on main (indented line, no
+  replacement) and passes now. The two hardened steps pass on both, so they
+  were not hiding a broken feature.
+
+**Results.** Smoke 13/13. PERF_PLACEHOLDER
+
 ## Round 6: find in file works, and keeps up in huge files
 
 Proof: [`proof/round-6/`](proof/round-6/).
@@ -279,5 +315,4 @@ Candidates found while working. Pick from here, and add to it.
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
-| B11 | test | Smoke steps for find in files and the changes panel only check that nothing crashed; round 6 found find in file silently broken. Check results (a hit count, a diff line) instead. | round 6 |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
