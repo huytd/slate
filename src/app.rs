@@ -4492,6 +4492,7 @@ fn tilde(p: &Path) -> String {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        log::debug!(target: "slate::frame", "app render");
         self.own_window = Some(window.window_handle());
         self.pump(cx);
         if !self.focus_lost_registered {
