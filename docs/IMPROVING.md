@@ -95,11 +95,33 @@ Commit screenshots and video under `docs/proof/<round>/` so they render in the P
 Append the round to [`improvement-log.md`](improvement-log.md): what changed,
 the headline numbers, and new backlog items found along the way.
 
+## Tools for finding out *why*
+
+- **Frame trace.** `RUST_LOG=slate::frame=debug target/release/slate DIR`
+  logs every editor prepaint with a phase breakdown (prepare / lines /
+  minimap / rest, quad count) and every text input, with millisecond
+  timestamps. If frames take longer than the gap between keys, the app falls
+  behind and the event loop never idles long enough to present a frame.
+- **Key-to-pixels latency.** `scripts/dev/keylatency.py` (used by
+  `gui-metrics.sh`) sends single keys with gaps between them; it does not
+  show backlog under continuous typing. For that, use the demo below.
+- **Typing demo.** `scripts/dev/demo-typing.sh BIN OUT.mp4 LABEL` types at
+  80 ms per key into line 60,000 of a 125k-line file and records it, then
+  prints how long after the last key the screen caught up. Record the new
+  build first, then the old one with `SETTLE_REF=<new>-line.png`: a stalled
+  app also looks "unchanged", so without the reference it would stop early.
+- **Profiler.** `perf record -g --call-graph dwarf -p $(pgrep slate)` against
+  a build with symbols (`CARGO_PROFILE_RELEASE_STRIP=false
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release
+  --target-dir target/prof`). DWARF reports are slow; keep recordings short.
+
 ## Notes on measuring
 
 - Compare runs on the **same machine** only. The JSON records CPU, core count
   and rustc version. `perf-compare.py` uses noise thresholds (5% for in-process,
-  15% for `app.*`) and requires the ranges not to overlap.
+  15% for `app.*`) and requires the ranges not to overlap. On a shared VM,
+  sub-millisecond benchmarks can still swing ~10% between runs: rerun one
+  that is flagged before believing it.
 - `app.*` metrics are measured under Xvfb with software Vulkan (lavapipe), so
   absolute CPU numbers are inflated by rendering. Relative changes are what count.
 - The benchmark corpus is pinned and checksummed (`scripts/dev/corpus.sh`).

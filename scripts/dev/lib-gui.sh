@@ -40,7 +40,7 @@ launch_slate() {
   SLATE_WIN=
   local deadline=$(( t0 + 60000 ))
   while [ -z "$SLATE_WIN" ] && [ "$(now_ms)" -lt $deadline ] && kill -0 "$SLATE_PID" 2>/dev/null; do
-    SLATE_WIN=$(xdotool search --onlyvisible --pid "$SLATE_PID" 2>/dev/null | head -1)
+    SLATE_WIN=$(xdotool search --onlyvisible --pid "$SLATE_PID" 2>/dev/null | head -1 || true)
     [ -n "$SLATE_WIN" ] || sleep 0.025  # (xdotool --sync polls at ~1s granularity)
   done
   STARTUP_MS=$(( $(now_ms) - t0 ))

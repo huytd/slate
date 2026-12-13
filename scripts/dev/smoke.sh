@@ -28,6 +28,9 @@ done
 rm -rf "$OUT"; mkdir -p "$OUT"
 FX=$OUT/workspace
 make_fixture "$FX"
+# A 125k-line file for the large-file editing step.
+python3 -c "import sys; open(sys.argv[2],'w').write(open(sys.argv[1]).read()*10)" \
+  "$("$HERE/corpus.sh")/gpui-0.3.0/src/window.rs" "$FX/big.rs"
 ensure_xvfb
 
 PASS=0; FAIL=0; ROWS=()
@@ -87,23 +90,31 @@ key ctrl+z; key ctrl+s; settle
 check "undo + save" "" "marker removed again" \
   bash -c "! grep -q '#L20' '$FX/requests/sessions.py'"
 
-# 5. Find in files (Ctrl+Shift+F)
+# 5. Edit a 125k-line file
+key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
+key ctrl+g; settle; typ "100000"; key Return; settle
+typ "SMOKEBIG"; key ctrl+s; settle 1.5
+shot "$OUT/06-large-file.png"
+check "edit + save 125k-line file" 06-large-file.png "line 100000 starts with marker" \
+  bash -c "sed -n 100000p '$FX/big.rs' | grep -q '^ *SMOKEBIG'"
+
+# 6. Find in files (Ctrl+Shift+F)
 key ctrl+shift+f; settle; typ "def merge_setting"; settle 2
-shot "$OUT/06-find-in-files.png"
-check "find in files" 06-find-in-files.png "no crash; see screenshot" true
+shot "$OUT/07-find-in-files.png"
+check "find in files" 07-find-in-files.png "no crash; see screenshot" true
 key Escape; settle 0.5
 
-# 6. Terminal (Ctrl+`)
+# 7. Terminal (Ctrl+`)
 key ctrl+grave; settle 2.5
 typ "echo smoke-ok > terminal-ok.txt"; key Return; settle 1.5
-shot "$OUT/07-terminal.png"
-check "terminal runs a command" 07-terminal.png "terminal-ok.txt written in workspace" \
+shot "$OUT/08-terminal.png"
+check "terminal runs a command" 08-terminal.png "terminal-ok.txt written in workspace" \
   bash -c "grep -q smoke-ok '$FX/terminal-ok.txt' 2>/dev/null"
 
-# 7. Changes / review (Ctrl+Shift+G)
+# 8. Changes / review (Ctrl+Shift+G)
 key ctrl+shift+g; settle 2
-shot "$OUT/08-changes.png"
-check "changes panel" 08-changes.png "no crash; see screenshot" true
+shot "$OUT/09-changes.png"
+check "changes panel" 09-changes.png "no crash; see screenshot" true
 
 ERRS=$(log_errors "$OUT/app.log")
 check "no errors logged" "" "$(echo "$ERRS" | grep -c . || true) error lines" test -z "$ERRS"
