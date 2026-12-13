@@ -30,6 +30,9 @@ for i in $(seq "$REPEAT"); do
   echo "$res" | grep -qE 'FAILED|panicked' && { echo "$res"; status=1; }
 done
 
+step "harness tests"
+python3 "$HERE/test_perf_compare.py" 2>&1 | tail -1 | grep -q '^OK' && echo "perf-compare: ok" || { echo "perf-compare tests failed"; status=1; }
+
 if [ $SMOKE = 1 ]; then
   step "GUI smoke test"
   "$HERE/smoke.sh" --bin target/release/slate --out "$OUT" || status=1

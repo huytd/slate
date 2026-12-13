@@ -4,6 +4,42 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 4: a before/after comparison that survives a noisy machine
+
+Proof: [`proof/round-4/`](proof/round-4/).
+
+**Problem.** `perf-compare.py` on two `perf.sh` runs reported noise as change
+(B9). Round 2 touched no measured code, yet 12 of 30 metrics came out
+"improved" or "regressed". Round 3 flagged three benchmarks of untouched code.
+Every verdict needed hand-waving.
+
+**Change.** New `scripts/dev/perf-ab.sh BASE_REV`: builds the base commit (in a
+worktree) and the working tree, then runs both sides' benchmarks and app
+metrics interleaved (base, new, new, base, ...) for 5 rounds, so drift in the
+VM's speed hits both alike. `perf-compare.py` reads its per-run medians and
+calls a metric changed only if the medians differ by the threshold (5%
+in-process, 10% `app.*`, and ≥ 0.5 points for CPU %) *and* every run on one
+side beats every run on the other. With fewer than 5 runs a side it never
+calls a change. `check.sh` runs the comparison's unit tests. IMPROVING.md
+step 5 now uses `perf-ab.sh`; new benchmarks go in a separate commit first,
+so the base side has them too.
+
+**Tests.** `scripts/dev/test_perf_compare.py` (9 cases, including the
+3-run and CPU-tick false alarms seen in the A/A runs below).
+
+**Results.** Comparisons of identical code (anything but ≈ is a false alarm):
+
+| Method | Flagged |
+|---|---:|
+| Two `perf.sh` runs (round 2) | 12 of 30 |
+| `perf-ab.sh`, 3 runs a side, first rule | 3 of 32 |
+| `perf-ab.sh`, 5 runs a side, final rule (byte-identical binaries) | 1 of 32 |
+
+Three runs a side were not enough: complete separation happens by chance 1
+time in 10 per metric, which matches the 3 of 32. Five makes it 1 in 126. The
+remaining flag (`doc.find_all.huge`, +7%) is noise between processes. A full
+A/B now takes ~25 minutes.
+
 ## Round 3: no repaints while idle
 
 Proof: [`proof/round-3/`](proof/round-3/).
@@ -137,4 +173,3 @@ Candidates found while working. Pick from here, and add to it.
 | B6 | perf/battery | After every edit, background highlighting re-parses from the edit to the end of the file (~65k lines at line 60k of the huge file), requesting a frame every 50 ms until done. Stop early once the parser state at a checkpoint matches the state from before the edit (shifted by the line delta). | `hl_work true` in the frame trace long after typing stops; `HlCache::work` |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
-| B9 | measurement | `perf-compare.py` flags noise as change on this shared VM: round 2 (no measured code touched) flagged 12 of 30 metrics, round 3 flagged 3 untouched ones. Interleave base/new runs, repeat, or use per-metric noise floors. | rounds 1–3 |
