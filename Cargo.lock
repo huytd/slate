@@ -4905,6 +4905,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "libc",
+ "log",
  "nucleo-matcher",
  "regex",
  "ropey",

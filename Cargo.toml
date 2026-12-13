@@ -21,6 +21,7 @@ two-face = "0.5.3"
 unicode-segmentation = "1"
 unicode-width = "0.2.3"
 env_logger = "0.11"
+log = "0.4"
 
 # GPUI ships windowing backends on Linux behind features; without them it is headless-only.
 [target.'cfg(target_os = "linux")'.dependencies]

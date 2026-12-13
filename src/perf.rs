@@ -21,6 +21,7 @@ use crate::syntax::{BUILTIN_THEME, HlCache, Syntax};
 
 /// Visible lines in a typical editor viewport.
 const VIEWPORT: usize = 60;
+const MINIMAP: usize = 460;
 
 fn corpus() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("SLATE_PERF_CORPUS")?);
@@ -161,7 +162,7 @@ fn perf_syntax() {
     let mut hl = HlCache::new();
     hl.get(&syn, &path, &doc.rope, 0, n);
     bench("syntax.repaint_after_edit.big", 10, || {
-        hl.invalidate_from(10);
+        hl.edited(10, 10, 10);
         hl.get(&syn, &path, &doc.rope, n / 2, n / 2 + VIEWPORT).len()
     });
 }
@@ -172,33 +173,37 @@ fn perf_syntax() {
 /// What one keystroke costs the UI thread: the edit itself plus everything the
 /// editor and app recompute for the next frame (see editor.rs `paint` and
 /// app.rs's per-frame outline refresh).
-fn keystroke_frame(doc: &mut Doc, syn: &Syntax, c: char) {
+fn keystroke_frame(doc: &mut Doc, syn: &Syntax, c: char, minimap: bool) {
     doc.type_char(c);
     let top = doc.rope.char_to_line(doc.cursor).saturating_sub(VIEWPORT / 2);
     let path = doc.path.clone();
     let rope = doc.rope.clone();
     black_box(doc.hl.get(syn, &path, &rope, top, top + VIEWPORT));
+    if minimap {
+        // editor.rs `minimap_paint`: 2px rows, so a 920px window shows ~460 lines.
+        let mm = top.saturating_sub(MINIMAP / 2);
+        black_box(doc.hl.get_display(syn, &path, &rope, mm, mm + MINIMAP));
+    }
     let comment = line_comment(&path);
-    let depths = doc.bracket_depths(comment).clone();
-    black_box(&depths[top.min(depths.len())..(top + VIEWPORT).min(depths.len())]);
+    black_box(doc.bracket_depths(comment, top, top + VIEWPORT));
     black_box(doc.longest_line());
     black_box(doc.dirty());
     black_box(doc.symbols());
 }
 
-fn keystroke_bench(name: &str, path: &Path, syn: &Syntax, keys: usize) {
+fn keystroke_bench(name: &str, path: &Path, syn: &Syntax, keys: usize, minimap: bool) {
     let mut doc = Doc::open(path, path.file_name().unwrap().to_string_lossy().into_owned());
     let mid = doc.rope.len_lines() / 2;
     doc.goto(mid, 0);
     // Prime the caches the way an open, already-painted editor would have them.
-    keystroke_frame(&mut doc, syn, ' ');
+    keystroke_frame(&mut doc, syn, ' ', minimap);
     let samples = "fn typed_by_bench() { let x = 1; }\n"
         .chars()
         .cycle()
         .take(keys)
         .map(|c| {
             let t = Instant::now();
-            keystroke_frame(&mut doc, syn, c);
+            keystroke_frame(&mut doc, syn, c, minimap);
             t.elapsed().as_secs_f64() * 1e3
         })
         .collect();
@@ -216,8 +221,9 @@ fn perf_doc() {
 
     bench("doc.open.huge", 5, || Doc::open(&huge, "huge.rs".into()).rope.len_chars());
 
-    keystroke_bench("doc.keystroke_frame.big", &big, &syn, 200);
-    keystroke_bench("doc.keystroke_frame.huge", &huge, &syn, 100);
+    keystroke_bench("doc.keystroke_frame.big", &big, &syn, 200, false);
+    keystroke_bench("doc.keystroke_frame.huge", &huge, &syn, 100, false);
+    keystroke_bench("doc.keystroke_frame_minimap.huge", &huge, &syn, 100, true);
 
     let mut doc = Doc::open(&huge, "huge.rs".into());
     bench("doc.find_all.huge", 5, || find_all(&doc.rope, "self", false, 100_000).len());
@@ -227,7 +233,8 @@ fn perf_doc() {
     });
     bench("doc.bracket_depths.huge", 3, || {
         doc.type_char('x');
-        doc.bracket_depths("//").len()
+        let n = doc.rope.len_lines();
+        doc.bracket_depths("//", n - VIEWPORT, n).len()
     });
     bench("doc.longest_line.huge", 5, || {
         doc.type_char('x');
@@ -236,6 +243,13 @@ fn perf_doc() {
     bench("doc.dirty_check.huge", 5, || {
         doc.type_char('x');
         doc.dirty()
+    });
+    // The platform text-input calls one typed key makes (editor.rs
+    // `EntityInputHandler`): report the caret, then insert at it.
+    bench("editor.ime_per_key.huge", 10, || {
+        doc.type_char('x');
+        let u = crate::editor::char_to_utf16(&doc.rope, doc.cursor);
+        crate::editor::utf16_to_char(&doc.rope, u)
     });
 
     // Undo/redo a burst of typing.

@@ -362,11 +362,17 @@ fn scan_line(lang: &Lang, path: &Arc<str>, lineno: u32, line: &str, out: &mut Ve
 
 /// Scan a whole in-memory text (an open buffer) for symbols.
 pub fn scan_text(rel_path: &str, text: impl Iterator<Item = String>) -> Vec<Symbol> {
+    scan_lines(rel_path, 0, text)
+}
+
+/// Scan consecutive lines starting at 0-based line `first`. Each line is scanned
+/// independently, so a buffer's symbols can be refreshed one edited range at a time.
+pub fn scan_lines(rel_path: &str, first: u32, text: impl Iterator<Item = String>) -> Vec<Symbol> {
     let Some(lang) = lang_for(rel_path) else { return vec![] };
     let path: Arc<str> = rel_path.into();
     let mut out = vec![];
     for (i, line) in text.enumerate() {
-        scan_line(lang, &path, i as u32, line.trim_end_matches(['\n', '\r']), &mut out);
+        scan_line(lang, &path, first + i as u32, line.trim_end_matches(['\n', '\r']), &mut out);
     }
     out
 }

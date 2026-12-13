@@ -17,8 +17,10 @@ use gpui::{
     actions, div, fill, font, point, prelude::*, px, quad, relative, size,
 };
 
+use ropey::Rope;
+
 use crate::doc::{Doc, FindBar, Reveal, find_all};
-use crate::input::{InputEvent, TextInput, to_utf16_offset, to_utf8_offset};
+use crate::input::{InputEvent, TextInput};
 use crate::symbols::line_comment;
 use crate::syntax::{Probe, Syntax};
 use crate::theme::{Col, Theme, alpha, hex, mul_alpha};
@@ -641,22 +643,19 @@ impl Focusable for EditorView {
 
 // ── IME ─────────────────────────────────────────────────────────────────────────
 
-fn char_to_byte(doc: &Doc, ch: usize) -> usize {
-    doc.rope.char_to_byte(ch.min(doc.rope.len_chars()))
+// The platform speaks UTF-16 offsets. Convert through the rope's indexes
+// (O(log n)); every input-handler call runs on each keystroke, and copying the
+// document to a String here made typing in a large file stall.
+
+/// Char index -> UTF-16 offset, clamped to the end of the document.
+pub(crate) fn char_to_utf16(rope: &Rope, ch: usize) -> usize {
+    rope.char_to_utf16_cu(ch.min(rope.len_chars()))
 }
 
-fn byte_to_char(doc: &Doc, byte: usize) -> usize {
-    let text = doc.rope.to_string();
-    let byte = byte.min(text.len());
-    // Round down to the enclosing char boundary — but a byte already on a
-    // boundary must stay put. Rounding it back one char made every insert land
-    // one character behind the caret.
-    let byte = if text.is_char_boundary(byte) {
-        byte
-    } else {
-        text[..byte].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
-    };
-    text[..byte].chars().count()
+/// UTF-16 offset -> char index, clamped to the end of the document. An offset
+/// inside a surrogate pair maps to the char it belongs to.
+pub(crate) fn utf16_to_char(rope: &Rope, u: usize) -> usize {
+    rope.utf16_cu_to_char(u.min(rope.len_utf16_cu()))
 }
 
 impl EntityInputHandler for EditorView {
@@ -667,21 +666,21 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.doc.rope.to_string();
-        let a = to_utf8_offset(&text, range_utf16.start).min(text.len());
-        let b = to_utf8_offset(&text, range_utf16.end).min(text.len());
-        actual_range.replace(to_utf16_offset(&text, a)..to_utf16_offset(&text, b));
-        text.get(a..b).map(|s| s.to_string())
+        let rope = &self.doc.rope;
+        let a = utf16_to_char(rope, range_utf16.start);
+        let b = utf16_to_char(rope, range_utf16.end).max(a);
+        actual_range.replace(char_to_utf16(rope, a)..char_to_utf16(rope, b));
+        Some(rope.slice(a..b).to_string())
     }
 
     fn selected_text_range(&mut self, _ignore: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
-        let text = self.doc.rope.to_string();
+        let rope = &self.doc.rope;
         // Report the whole selection (collapsed to the cursor when there is
         // none), so platform text input replaces exactly what the user sees.
         let range = match self.doc.selection() {
-            Some((a, b)) => to_utf16_offset(&text, char_to_byte(&self.doc, a))..to_utf16_offset(&text, char_to_byte(&self.doc, b)),
+            Some((a, b)) => char_to_utf16(rope, a)..char_to_utf16(rope, b),
             None => {
-                let u = to_utf16_offset(&text, char_to_byte(&self.doc, self.doc.cursor));
+                let u = char_to_utf16(rope, self.doc.cursor);
                 u..u
             }
         };
@@ -702,22 +701,20 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        log::debug!(target: "slate::frame", "input {new_text:?}");
         if self.doc.read_only {
             return;
         }
-        let text = self.doc.rope.to_string();
-        let (a_byte, b_byte) = match &range_utf16 {
-            Some(r) => (to_utf8_offset(&text, r.start), to_utf8_offset(&text, r.end)),
+        let (a, b) = match &range_utf16 {
+            Some(r) => (utf16_to_char(&self.doc.rope, r.start), utf16_to_char(&self.doc.rope, r.end)),
             None => match self.doc.selection() {
-                Some((a, b)) => (char_to_byte(&self.doc, a), char_to_byte(&self.doc, b)),
+                Some(sel) => sel,
                 None => {
-                    let c = char_to_byte(&self.doc, self.doc.cursor);
+                    let c = self.doc.cursor.min(self.doc.rope.len_chars());
                     (c, c)
                 }
             },
         };
-        let a = byte_to_char(&self.doc, a_byte);
-        let b = byte_to_char(&self.doc, b_byte);
         let clean: String = new_text.chars().filter(|c| *c != '\r').collect();
         let mut chars = clean.chars();
         if range_utf16.is_none() && self.doc.selection().is_none() && a == b && a == self.doc.cursor {
@@ -752,9 +749,7 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let text = self.doc.rope.to_string();
-        let byte = to_utf8_offset(&text, range_utf16.start);
-        let ch = byte_to_char(&self.doc, byte);
+        let ch = utf16_to_char(&self.doc.rope, range_utf16.start);
         let (line, col) = {
             let l = self.doc.rope.char_to_line(ch.min(self.doc.rope.len_chars()));
             (l, ch - self.doc.rope.line_to_char(l))
@@ -766,8 +761,7 @@ impl EntityInputHandler for EditorView {
 
     fn character_index_for_point(&mut self, point: Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
         let ch = self.pos_to_char(point);
-        let text = self.doc.rope.to_string();
-        Some(to_utf16_offset(&text, char_to_byte(&self.doc, ch)))
+        Some(char_to_utf16(&self.doc.rope, ch))
     }
 }
 
@@ -997,7 +991,11 @@ impl Element for EditorElement {
             };
         }
 
+        // Per-frame phase timings: RUST_LOG=slate::frame=debug
+        let trace = log::log_enabled!(target: "slate::frame", log::Level::Debug);
+        let t_start = std::time::Instant::now();
         let prep = self.view.update(cx, |v, _cx| v.prepare(&self.ctx, bounds, &m, has_focus));
+        let t_prepare = t_start.elapsed();
         let th2 = &th;
         let mut quads: Vec<PaintQuad> = vec![fill(bounds, th.bg)];
         let mut paths: Vec<(Path, Hsla)> = vec![];
@@ -1017,8 +1015,7 @@ impl Element for EditorElement {
         let depths = {
             let cpath = self.view.read(cx).doc.path.clone();
             let comment = line_comment(&cpath);
-            let all = self.view.update(cx, |v, _| v.doc.bracket_depths(comment).clone());
-            (prep.first..prep.last).map(|l| all.get(l).copied().unwrap_or(0)).collect::<Vec<u16>>()
+            self.view.update(cx, |v, _| v.doc.bracket_depths(comment, prep.first, prep.last))
         };
 
         let unit = {
@@ -1336,9 +1333,11 @@ impl Element for EditorElement {
         }
 
         // minimap
+        let t_lines = t_start.elapsed();
         if let Some(mm) = prep.mm_rect {
             self.minimap_paint(&mut quads, cx, mm, &toks, &probe);
         }
+        let t_minimap = t_start.elapsed();
 
         // scrollbar
         {
@@ -1356,13 +1355,17 @@ impl Element for EditorElement {
                     quads.push(fill(Bounds::new(point(px(x0), px(yy)), size(px(w), px(2.0))), col));
                 };
                 if let Some(mm) = &self.ctx.markers {
-                    for (&l, mk) in mm.iter() {
-                        let c = match mk {
-                            Marker::Added => th2.git_added,
-                            Marker::Modified => th2.git_modified,
-                            Marker::DeletedAbove => th2.git_deleted,
-                        };
-                        mark(l, mul_alpha(c, 0.8), f32::from(sb.left()) + 1.0, 3.0, &mut quads);
+                    let kind = |mk: &Marker| match mk {
+                        Marker::Added => 0u8,
+                        Marker::Modified => 1,
+                        Marker::DeletedAbove => 2,
+                    };
+                    let sb_h = f32::from(sb.bottom() - sb.top());
+                    for (k, r0, r1) in scrollbar_mark_runs(mm.iter().map(|(&l, mk)| (l, kind(mk))), n_lines, sb_h) {
+                        let c = [th2.git_added, th2.git_modified, th2.git_deleted][k as usize];
+                        let y = f32::from(sb.top()) + r0 as f32;
+                        let h = (r1 - r0) as f32 + 2.0;
+                        quads.push(fill(Bounds::new(point(sb.left() + px(1.0), px(y)), size(px(3.0), px(h))), mul_alpha(c, 0.8)));
                     }
                 }
                 if !find_matches.is_empty() {
@@ -1395,6 +1398,20 @@ impl Element for EditorElement {
             }).detach();
         }
 
+        if trace {
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            log::debug!(
+                target: "slate::frame",
+                "editor prepaint {:.2}ms: prepare {:.2} | lines {:.2} | minimap {:.2} | rest {:.2} | quads {} hl_work {}",
+                ms(t_start.elapsed()),
+                ms(t_prepare),
+                ms(t_lines - t_prepare),
+                ms(t_minimap - t_lines),
+                ms(t_start.elapsed() - t_minimap),
+                quads.len(),
+                prep.hl_work
+            );
+        }
         ElemPrepaint { quads, paths, lines: draw_lines, over_quads }
     }
 
@@ -1453,7 +1470,8 @@ impl EditorElement {
         let local_toks = if mm_first == last_first {
             toks.to_vec()
         } else {
-            self.view.update(cx, |v, _| v.doc.hl.get(self.ctx.syntax.as_ref(), &v.doc.path.clone(), &v.doc.rope.clone(), mm_first, mm_last))
+            // Stale tokens are fine at 2px a line; exact ones arrive with background work.
+            self.view.update(cx, |v, _| v.doc.hl.get_display(self.ctx.syntax.as_ref(), &v.doc.path.clone(), &v.doc.rope.clone(), mm_first, mm_last))
         };
         let line_h = last_line_h.max(1.0);
         for (k, l) in (mm_first..mm_last).enumerate() {
@@ -1839,4 +1857,85 @@ fn find_bar(entity: Entity<EditorView>, q: Entity<TextInput>, r: Entity<TextInpu
 
 pub fn open_find_on(entity: &Entity<EditorView>, replace: bool, cx: &mut App) {
     let _ = entity.update(cx, |v, cx| v.open_find(replace, cx));
+}
+
+/// Scrollbar overview marks, merged so the quad count is bounded by the
+/// scrollbar's height in pixels rather than by the number of marked lines (a
+/// new 100k-line file marks every line as added). Lines map to pixel rows as
+/// `line / n_lines * height`. Each run covers rows `start..=end` of one kind,
+/// and is drawn from `start` to `end + 2` px, like the per-line 2 px marks it replaces.
+pub fn scrollbar_mark_runs<K: Copy + Ord>(marks: impl Iterator<Item = (usize, K)>, n_lines: usize, height: f32) -> Vec<(K, u32, u32)> {
+    let n = n_lines.max(1) as f32;
+    let mut rows: Vec<(K, u32)> = marks.map(|(line, k)| (k, (line as f32 / n * height).floor().max(0.0) as u32)).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let mut runs: Vec<(K, u32, u32)> = vec![];
+    for (k, r) in rows {
+        match runs.last_mut() {
+            Some((pk, _, end)) if *pk == k && r <= *end + 1 => *end = r,
+            _ => runs.push((k, r, r)),
+        }
+    }
+    runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{char_to_utf16, scrollbar_mark_runs, utf16_to_char};
+    use crate::input::{to_utf16_offset, to_utf8_offset};
+    use ropey::Rope;
+
+    /// The string-based conversions the IME handler used before (each one
+    /// copied the whole document): the oracle for the O(log n) rope versions.
+    fn oracle_char_to_utf16(text: &str, ch: usize) -> usize {
+        let byte = text.char_indices().nth(ch).map(|(i, _)| i).unwrap_or(text.len());
+        to_utf16_offset(text, byte)
+    }
+    fn oracle_utf16_to_char(text: &str, u: usize) -> usize {
+        let byte = to_utf8_offset(text, u).min(text.len());
+        text[..byte].chars().count()
+    }
+
+    #[test]
+    fn ime_offsets_match_string_conversions() {
+        // ASCII, 2-, 3- and 4-byte chars (the last is a UTF-16 surrogate pair), CRLF.
+        let text = "fn main() {\r\n    let é = \"中文\"; // 😀 ok\n\t👍🏽x\n}\n";
+        let rope = Rope::from_str(text);
+        let n = text.chars().count();
+        for ch in 0..=n {
+            let u = oracle_char_to_utf16(text, ch);
+            assert_eq!(char_to_utf16(&rope, ch), u, "char {ch} -> utf16");
+            assert_eq!(utf16_to_char(&rope, u), ch, "utf16 {u} -> char");
+        }
+        // Out of range clamps to the end instead of panicking.
+        let end16 = oracle_char_to_utf16(text, n);
+        assert_eq!(char_to_utf16(&rope, n + 50), end16);
+        assert_eq!(utf16_to_char(&rope, end16 + 50), n);
+        assert_eq!(oracle_utf16_to_char(text, end16 + 50), n);
+        // The text the platform asks for is the rope slice between the converted offsets.
+        let (a, b) = (utf16_to_char(&rope, 12), utf16_to_char(&rope, 30));
+        let (ba, bb) = (to_utf8_offset(text, 12), to_utf8_offset(text, 30));
+        assert_eq!(rope.slice(a..b).to_string(), &text[ba..bb]);
+    }
+
+    #[test]
+    fn mark_runs_are_bounded_by_height_and_cover_every_mark() {
+        // Every line of a 124k-line file marked: one run per kind, not 124k quads.
+        let runs = scrollbar_mark_runs((0..124_000).map(|l| (l, 0u8)), 124_000, 900.0);
+        assert_eq!(runs, vec![(0, 0, 899)]);
+
+        // Sparse marks of two kinds: each mark's row is covered by a run of its kind.
+        let marks: Vec<(usize, u8)> = vec![(10, 0), (11, 0), (12, 1), (500, 0), (999, 1), (5000, 1)];
+        let runs = scrollbar_mark_runs(marks.iter().copied(), 10_000, 800.0);
+        for &(line, k) in &marks {
+            let row = (line as f32 / 10_000.0 * 800.0).floor() as u32;
+            assert!(runs.iter().any(|&(rk, a, b)| rk == k && a <= row && row <= b), "mark {line} ({k}) not covered: {runs:?}");
+        }
+        assert!(runs.len() <= marks.len());
+        // Adjacent rows of one kind merge; a gap starts a new run.
+        let runs = scrollbar_mark_runs([(0, 0u8), (1, 0), (3, 0)].into_iter(), 100, 100.0);
+        assert_eq!(runs, vec![(0, 0, 1), (0, 3, 3)]);
+
+        assert!(scrollbar_mark_runs(std::iter::empty::<(usize, u8)>(), 0, 500.0).is_empty());
+    }
 }

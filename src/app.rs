@@ -1632,17 +1632,10 @@ impl AppView {
         let syms = self
             .active_doc
             .as_ref()
-            .and_then(|p| self.docs.get(p))
-            .map(|e| (*e.read(cx).doc.syms.1).clone())
-            .unwrap_or_default();
-        // syms cache may be stale; refresh via symbols()
-        let syms = self
-            .active_doc
-            .as_ref()
             .and_then(|p| self.docs.get(p).cloned())
             .map(|e| e.update(cx, |v, _| v.doc.symbols()))
             .map(|a| (*a).clone())
-            .unwrap_or(syms);
+            .unwrap_or_default();
         self.palette.file_syms = syms;
         self.palette.show_with("@", cx);
         cx.notify();

@@ -55,7 +55,7 @@ fn workspace_for(p: &Path) -> PathBuf {
 fn main() -> ExitCode {
     // GPUI reports failures (e.g. a window that could not open) via `log`; without a
     // logger they vanish. Errors print by default, `RUST_LOG=info` for more.
-    env_logger::init();
+    env_logger::Builder::from_default_env().format_timestamp_millis().init();
     let bundle = platform::app_bundle();
     if bundle.is_some() {
         platform::import_login_path();
