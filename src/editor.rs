@@ -212,6 +212,8 @@ pub struct EditorView {
     dragging_minimap: bool,
     pub find_query_input: Option<Entity<TextInput>>,
     pub find_replace_input: Option<Entity<TextInput>>,
+    /// The find bar just closed while it had focus: give it back to the text.
+    refocus_text: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -236,6 +238,7 @@ impl EditorView {
             dragging_minimap: false,
             find_query_input: None,
             find_replace_input: None,
+            refocus_text: false,
             _subs: vec![],
         }
     }
@@ -260,10 +263,17 @@ impl EditorView {
                 t.placeholder = "Replace".into();
                 t
             });
-            let sub_q = cx.subscribe(&q, |view: &mut EditorView, _, ev, cx| match ev {
+            let sub_q = cx.subscribe(&q, |view: &mut EditorView, input, ev, cx| match ev {
                 InputEvent::Enter => view.find_step(1, cx),
                 InputEvent::Escape => view.close_find(cx),
-                InputEvent::Changed => cx.notify(),
+                InputEvent::Changed => {
+                    // The query lives in the input; paint searches for `doc.find.query`.
+                    let text = input.read(cx).content.to_string();
+                    if let Some(f) = view.doc.find.as_mut() {
+                        f.query = text;
+                    }
+                    cx.notify()
+                }
             });
             let sub_r = cx.subscribe(&r, |view: &mut EditorView, _, ev, cx| match ev {
                 InputEvent::Enter => view.replace_one(cx),
@@ -296,6 +306,7 @@ impl EditorView {
 
     fn close_find(&mut self, cx: &mut Context<Self>) {
         self.doc.find = None;
+        self.refocus_text = true;
         cx.notify();
     }
 
@@ -1525,6 +1536,11 @@ impl EditorElement {
 
 /// The editor pane: focusable wrapper + custom element + find bar overlay.
 pub fn editor_element(entity: Entity<EditorView>, ctx: EditorCtx, window: &mut Window, cx: &mut App) -> AnyElement {
+    if entity.read(cx).refocus_text {
+        let fh = entity.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        entity.update(cx, |v, _| v.refocus_text = false);
+    }
     let view = entity.read(cx);
     let focus_handle = view.focus_handle.clone();
     let has_focus = focus_handle.is_focused(window);

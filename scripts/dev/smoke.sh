@@ -97,6 +97,13 @@ key ctrl+z; key ctrl+s; settle
 check "undo + save" "" "marker removed again" \
   bash -c "! grep -q '#L20' '$FX/requests/sessions.py'"
 
+# 4b. Find in file (Ctrl+F): the query jumps to its first match
+key ctrl+g; settle; typ "1"; key Return; settle
+key ctrl+f; settle; typ "def mount"; settle; shot "$OUT/05b-find.png"
+key Escape; settle; key Left; typ "#FIND"; key ctrl+s; settle
+check "find in file" 05b-find.png "marker landed on 'def mount'" \
+  bash -c "grep -q '#FINDdef mount' '$FX/requests/sessions.py'"
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle
