@@ -34,7 +34,9 @@ HEAD_DESC=$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)
 
 AB=$ROOT/target/ab
 SRC_BASE=$AB/src-base
-export CARGO_TARGET_DIR=$AB/cargo  # shared, so dependencies build once
+# One target dir per side. A shared one is not safe: cargo judges freshness by
+# mtime, and the base worktree's files are newer than the working tree's, so
+# the second build can reuse the first one's binaries (round 5 lost an A/B to this).
 mkdir -p "$AB" target/perf
 CORPUS=$("$HERE/corpus.sh")
 
@@ -42,6 +44,7 @@ CORPUS=$("$HERE/corpus.sh")
 build() {
   local side=$1 manifest=$2 bench
   echo "[ab] building $side" >&2
+  export CARGO_TARGET_DIR=$AB/cargo-$side
   cargo build --release --quiet --manifest-path "$manifest"
   cp "$CARGO_TARGET_DIR/release/slate" "$AB/$side-app"
   bench=$(cargo test --release --no-run --bin slate --manifest-path "$manifest" --message-format=json 2>/dev/null \
@@ -59,6 +62,12 @@ git worktree add --quiet --detach "$SRC_BASE" "$BASE_SHA"
 trap 'git -C "$ROOT" worktree remove --force "$SRC_BASE" 2>/dev/null || true' EXIT
 build base "$SRC_BASE/Cargo.toml"
 build new "$ROOT/Cargo.toml"
+# Different sources must give different binaries, or the comparison is void.
+if ! git diff --quiet "$BASE_SHA" -- src Cargo.toml Cargo.lock build.rs vendor \
+   && cmp -s "$AB/base-bench" "$AB/new-bench"; then
+  echo "[ab] base and new sources differ but built identical binaries; aborting" >&2
+  exit 1
+fi
 
 RAW=$AB/$LABEL.raw
 : > "$RAW"
