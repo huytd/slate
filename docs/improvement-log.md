@@ -4,6 +4,39 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 3: no repaints while idle
+
+Proof: [`proof/round-3/`](proof/round-3/).
+
+**Problem.** Idle on the Welcome page, slate used 5.2% CPU (B4). A new
+`app render` trace showed one full re-render per second, and one editor
+frame per second with a file open.
+
+**Cause.** The 100 ms ticker marks the app changed after its once-a-second
+disk check, whether or not any file was reloaded (`AppView::tick`).
+
+**Change.** The tick re-renders only when something it checks changed. Two
+pieces of UI relied on the stray repaint, so the tick now drives them
+explicitly: the save toast's fade (its last 0.6 s) and the terminal tab's
+busy dot (off 1.2 s after the last output, now `TERM_BUSY_FOR`).
+
+**Tests.** New metrics `app.idle_renders` and `app.idle_frames.editor`
+(counts over 5 s idle, from the trace; far steadier than CPU %), and a smoke
+step that fails if the Welcome page re-renders more than once in 3 s idle.
+Screenshots confirm the toast and the busy dot still clear.
+
+**Results.**
+
+| Metric | Before | After |
+|---|---:|---:|
+| `app.idle_renders` (5 s) | 5 | 0 |
+| `app.idle_frames.editor` (5 s) | 5 | 0 |
+| `app.idle_cpu` | 5.2% | 1.0% |
+
+Three in-process benchmarks of untouched code were flagged slower
+(`syntax.load_set`, `doc.find_all.huge`, `symbols.index_workspace`): noise,
+like round 2's A/A run. See B9.
+
 ## Round 2: shortcut labels that match the keymap
 
 Proof: [`proof/round-2/`](proof/round-2/).
@@ -100,9 +133,8 @@ Candidates found while working. Pick from here, and add to it.
 | # | Area | Item | Evidence |
 |---|---|---|---|
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
-| B4 | perf | Idle CPU is non-zero with nothing happening (welcome page). Something repaints or polls continuously. | `app.idle_cpu` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
 | B6 | perf/battery | After every edit, background highlighting re-parses from the edit to the end of the file (~65k lines at line 60k of the huge file), requesting a frame every 50 ms until done. Stop early once the parser state at a checkpoint matches the state from before the edit (shifted by the line delta). | `hl_work true` in the frame trace long after typing stops; `HlCache::work` |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
-| B9 | measurement | `perf-compare.py` thresholds are too tight for sub-millisecond benchmarks on a shared VM (`doc.undo_redo_25_groups.big` swings ~10%); use repeated runs or a per-metric noise floor. | round 1 |
+| B9 | measurement | `perf-compare.py` flags noise as change on this shared VM: round 2 (no measured code touched) flagged 12 of 30 metrics, round 3 flagged 3 untouched ones. Interleave base/new runs, repeat, or use per-metric noise floors. | rounds 1–3 |

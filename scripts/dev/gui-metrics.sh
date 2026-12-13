@@ -4,6 +4,8 @@
 #   app.startup_to_window      exec -> window mapped (ms)
 #   app.rss_after_open         resident memory once the workspace is indexed (MB)
 #   app.idle_cpu               CPU use while idle on the welcome page after indexing (%)
+#   app.idle_renders           app re-renders in 5 s idle on the welcome page
+#   app.idle_frames.editor     editor frames in 5 s idle with a small file open
 #   app.key_latency.small      key press -> pixels on screen, ~800-line file (ms)
 #   app.key_latency.huge       key press -> pixels on screen, 125k-line file (ms)
 # Rendering is software Vulkan (lavapipe), so absolute numbers overstate real
@@ -48,16 +50,24 @@ key_latency() {
   "$PY" "$HERE/keylatency.py" "$SLATE_WIN" --keys 12 --gap 0.6 | awk '/^median/ { print $2 }'
 }
 
-startup=(); rss=(); idle=(); small=(); huge=()
+# count_since LOG START_LINE PATTERN: matching lines appended after START_LINE
+count_since() { tail -n +"$(( $2 + 1 ))" "$1" | grep -c "$3" || true; }
+export RUST_LOG=${RUST_LOG:-warn,slate::frame=debug}  # render/frame trace for the idle counts
+
+startup=(); rss=(); idle=(); renders=(); edframes=(); small=(); huge=()
 for i in $(seq "$RUNS"); do
   git -C "$FX" checkout -q -- . 2>/dev/null
   launch_slate "$BIN" "$FX" "$WORK/app.log" || exit 1
   startup+=("$STARTUP_MS")
   sleep 4  # workspace index + first paints
   rss+=("$(rss_mb "$SLATE_PID")")
+  n0=$(wc -l <"$WORK/app.log")
   c0=$(cpu_ms "$SLATE_PID"); sleep 5; c1=$(cpu_ms "$SLATE_PID")
   idle+=("$(awk -v a="$c0" -v b="$c1" 'BEGIN { printf "%.2f", (b - a) / 50 }')")
+  renders+=("$(count_since "$WORK/app.log" "$n0" "app render")")
   small+=("$(key_latency sessions.py 400)")
+  sleep 3; n0=$(wc -l <"$WORK/app.log"); sleep 5
+  edframes+=("$(count_since "$WORK/app.log" "$n0" "editor prepaint")")
   huge+=("$(key_latency huge.rs 60000)")
   alive || { echo "app died during run $i" >&2; cat "$WORK/app.log" >&2; exit 1; }
   stop_slate
@@ -65,5 +75,7 @@ done
 emit app.startup_to_window ms "${startup[@]}"
 emit app.rss_after_open MB "${rss[@]}"
 emit app.idle_cpu pct "${idle[@]}"
+emit app.idle_renders renders "${renders[@]}"
+emit app.idle_frames.editor frames "${edframes[@]}"
 emit app.key_latency.small ms "${small[@]}"
 emit app.key_latency.huge ms "${huge[@]}"
