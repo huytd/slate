@@ -20,6 +20,11 @@ syntect = { version = "5.3.0", default-features = false, features = ["parsing", 
 two-face = "0.5.3"
 unicode-segmentation = "1"
 unicode-width = "0.2.3"
+env_logger = "0.11"
+
+# GPUI ships windowing backends on Linux behind features; without them it is headless-only.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland"] }
 
 [build-dependencies]
 sha2 = "0.10"

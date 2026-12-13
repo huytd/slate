@@ -10,6 +10,8 @@ mod icons;
 mod input;
 mod palette;
 mod panels;
+#[cfg(test)]
+mod perf;
 mod platform;
 mod review;
 mod seti;
@@ -51,6 +53,9 @@ fn workspace_for(p: &Path) -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    // GPUI reports failures (e.g. a window that could not open) via `log`; without a
+    // logger they vanish. Errors print by default, `RUST_LOG=info` for more.
+    env_logger::init();
     let bundle = platform::app_bundle();
     if bundle.is_some() {
         platform::import_login_path();
@@ -130,7 +135,8 @@ fn main() -> ExitCode {
         let open_file_c = open_m;
         let root_c = root_m;
         let base_c = base_m;
-        let window_options = WindowOptions {
+        #[allow(unused_mut)] // only mutated on non-macOS
+        let mut window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.0), px(420.0))),
             app_id: Some("slate".into()),
@@ -146,9 +152,8 @@ fn main() -> ExitCode {
         };
         #[cfg(not(target_os = "macos"))]
         {
-            window_options.window_decorations = Some(WindowDecorations::Client);
+            window_options.window_decorations = Some(gpui::WindowDecorations::Client);
         }
-        #[allow(unused_mut)]
         let view = cx
             .open_window(window_options, move |window, cx| {
                     let view = cx.new(|cx| app::AppView::new(root_c, open_file_c, base_c, no_folder_m, cx));
