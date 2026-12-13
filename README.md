@@ -33,14 +33,16 @@ scripts/bundle-macos.sh --install   # builds Slate.app, installs to /Application
 
 ## Keys
 
-On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt. The full list is in the command palette (⌘⇧P).
+On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt. The full list, with each key as
+bound on your platform, is in the command palette (⇧⌘P).
 
 | Key | Action |
 | --- | --- |
-| ⌘P / ⌘T / ⌘R / ⌃G | Go to file / workspace symbol / file symbol / line |
+| ⌘P / ⇧⌘R / ⌘R / ⌃G | Go to file / workspace symbol / file symbol / line |
+| ⌘T | New tab |
 | F12, ⇧F12 | Go to definition, find references |
-| ⌃- / ⌃⇧- | Back / forward |
-| ⌘F, ⌥⌘F, ⌘⇧F | Find / replace in file, find in files |
+| ⌃- / ⌃⇧- (Linux, Windows: Alt+← / Alt+→) | Back / forward |
+| ⌘F, ⌥⌘F, ⇧⌘F | Find / replace in file, find in files |
 | ⌘B / ⌘J | Toggle navigator / terminal panel |
 | ⌃` / ⌃⇧` | Focus / new terminal |
 | ⌘S, ⌘W | Save, close tab |

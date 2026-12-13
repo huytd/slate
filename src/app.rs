@@ -5,6 +5,7 @@
 //! cursor). Also global actions/shortcuts, navigation history and persistence.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -96,52 +97,150 @@ struct Loc {
     col: usize,
 }
 
-pub const COMMANDS: &[(&str, &str)] = &[
-    ("Go to File", "⌘P"),
-    ("Go to Symbol in Workspace", "⌘⇧R"),
-    ("Go to Symbol in Editor", "⌘R"),
-    ("Go to Line", "⌃G"),
-    ("Go to Definition", "F12"),
-    ("Find References", "⇧F12"),
-    ("Go Back", "⌃-"),
-    ("Go Forward", "⌃⇧-"),
-    ("Search: Find in Files", "⌘⇧F"),
-    ("View: Show Files", "⌘⇧E"),
-    ("View: Show Changes", "⌘⇧G"),
-    ("View: Toggle Navigator", "⌘B"),
-    ("View: Dock Navigator Left", ""),
-    ("View: Dock Navigator Right", ""),
-    ("View: Toggle Terminal Panel", "⌘J"),
-    ("View: Toggle Minimap", ""),
-    ("View: Show Outline", ""),
-    ("Terminal: New Terminal", "⌃⇧`"),
-    ("Terminal: Focus Terminal", "⌃`"),
-    ("Terminal: Toggle Copy on Select", ""),
-    ("Review: Open Changes", ""),
-    ("File: Save", "⌘S"),
-    ("File: Save All", "⌥⌘S"),
-    ("View: Close Editor", "⌘W"),
-    ("Symbols: Reindex Workspace", ""),
-    ("Git: Refresh", ""),
-    ("View: Zoom In (editor font)", "⌘="),
-    ("View: Zoom Out (editor font)", "⌘-"),
-    ("View: Reset Zoom", "⌘0"),
-    ("View: Reset Layout", ""),
-    ("File: New Window", "⌘⇧N"),
-    ("File: New Untitled Tab", "⌘T"),
-    ("File: Open Folder…", "⌘O"),
-    ("Shell Command: Install 'slate' Command in PATH", ""),
-    ("Preferences: Next Color Theme", ""),
+/// Command palette entries (`>`). Shortcuts are looked up from the keymap
+/// (`shortcut`), never written by hand.
+pub const COMMANDS: &[&str] = &[
+    "Go to File",
+    "Go to Symbol in Workspace",
+    "Go to Symbol in Editor",
+    "Go to Line",
+    "Go to Definition",
+    "Find References",
+    "Go Back",
+    "Go Forward",
+    "Search: Find in Files",
+    "View: Show Files",
+    "View: Show Changes",
+    "View: Toggle Navigator",
+    "View: Dock Navigator Left",
+    "View: Dock Navigator Right",
+    "View: Toggle Terminal Panel",
+    "View: Toggle Minimap",
+    "View: Show Outline",
+    "Terminal: New Terminal",
+    "Terminal: Focus Terminal",
+    "Terminal: Toggle Copy on Select",
+    "Review: Open Changes",
+    "File: Save",
+    "File: Save All",
+    "View: Close Editor",
+    "Symbols: Reindex Workspace",
+    "Git: Refresh",
+    "View: Zoom In (editor font)",
+    "View: Zoom Out (editor font)",
+    "View: Reset Zoom",
+    "View: Reset Layout",
+    "File: New Window",
+    "File: New Untitled Tab",
+    "File: Open Folder…",
+    "Shell Command: Install 'slate' Command in PATH",
+    "Preferences: Next Color Theme",
 ];
 
-/// Turn macOS key glyphs into Ctrl/Alt/Shift labels on other platforms.
-pub fn key_label(s: &str) -> String {
-    if MAC {
-        s.to_string()
+/// A GPUI keystroke spec (`"cmd-shift-r"`) as a label: macOS glyphs in
+/// Apple's order (⌃⌥⇧⌘), or `Ctrl+Shift+R` elsewhere.
+pub fn format_keys(keys: &str, mac: bool) -> String {
+    let parts: Vec<&str> = keys.split('-').collect();
+    let (mods, key) = parts.split_at(parts.len() - 1);
+    let has = |m: &str| mods.contains(&m);
+    let key = match key[0] {
+        "minus" => "-".to_string(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "enter" => if mac { "↩".into() } else { "Enter".into() },
+        "backspace" => if mac { "⌫".into() } else { "Backspace".into() },
+        "escape" => "Esc".into(),
+        "tab" => "Tab".into(),
+        k => k.to_uppercase(),
+    };
+    if mac {
+        let mut out = String::new();
+        for (m, g) in [("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")] {
+            if has(m) {
+                out.push_str(g);
+            }
+        }
+        out + &key
     } else {
-        s.replace('⌘', "Ctrl+").replace('⌥', "Alt+").replace('⌃', "Ctrl+").replace('⇧', "Shift+")
+        let mut out: Vec<String> = vec![];
+        for (m, g) in [("ctrl", "Ctrl"), ("cmd", "Super"), ("alt", "Alt"), ("shift", "Shift")] {
+            if has(m) {
+                out.push(g.to_string());
+            }
+        }
+        out.push(key);
+        out.join("+")
     }
 }
+
+/// The app action a palette command shares with a key binding, if any.
+fn command_action(cmd: &str) -> Option<Box<dyn gpui::Action>> {
+    Some(match cmd {
+        "Go to File" => Box::new(AppGoToFile),
+        "Go to Symbol in Workspace" => Box::new(AppGoToSymbolWs),
+        "Go to Symbol in Editor" => Box::new(AppGoToSymbolFile),
+        "Go to Line" => Box::new(AppGoToLine),
+        "Go to Definition" => Box::new(AppGoToDef),
+        "Find References" => Box::new(AppFindRefs),
+        "Go Back" => Box::new(AppHistoryBack),
+        "Go Forward" => Box::new(AppHistoryFwd),
+        "Search: Find in Files" => Box::new(AppFindInFiles),
+        "View: Show Files" => Box::new(AppShowFiles),
+        "View: Show Changes" => Box::new(AppShowChanges),
+        "View: Toggle Navigator" => Box::new(AppToggleNav),
+        "View: Toggle Terminal Panel" => Box::new(AppTogglePanel),
+        "Terminal: New Terminal" => Box::new(AppNewTerminal),
+        "Terminal: Focus Terminal" => Box::new(AppFocusTerminal),
+        "File: Save" => Box::new(AppSave),
+        "File: Save All" => Box::new(AppSaveAll),
+        "View: Close Editor" => Box::new(AppCloseTab),
+        "View: Zoom In (editor font)" => Box::new(AppZoomIn),
+        "View: Zoom Out (editor font)" => Box::new(AppZoomOut),
+        "View: Reset Zoom" => Box::new(AppZoomReset),
+        "File: New Window" => Box::new(AppNewWindow),
+        "File: New Untitled Tab" => Box::new(AppNewEditorTab),
+        "File: Open Folder…" => Box::new(AppOpenFolder),
+        "Commands" => Box::new(AppCmdPalette),
+        _ => return None,
+    })
+}
+
+/// Shortcut label for every command, from the first app-level binding of its action.
+fn shortcut_labels(mac: bool) -> HashMap<&'static str, String> {
+    let (_, defs) = keymap(mac);
+    COMMANDS
+        .iter()
+        .chain(&["Commands"])
+        .filter_map(|&c| {
+            let action = command_action(c)?;
+            let def = defs.iter().find(|d| matches!(d.ctx, None | Some("Slate")) && d.action.partial_eq(action.as_ref()))?;
+            Some((c, format_keys(&def.keys, mac)))
+        })
+        .collect()
+}
+
+/// This platform's shortcut for a palette command ("" if unbound).
+pub fn shortcut(cmd: &str) -> &'static str {
+    static LABELS: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    LABELS.get_or_init(|| shortcut_labels(MAC)).get(cmd).map(String::as_str).unwrap_or("")
+}
+
+/// Palette commands with their shortcut labels.
+pub fn commands_with_keys() -> &'static [(&'static str, &'static str)] {
+    static LIST: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+    LIST.get_or_init(|| COMMANDS.iter().map(|&c| (c, shortcut(c))).collect())
+}
+
+/// Welcome page chips: (label, command). The key shown is the command's shortcut.
+const WELCOME_CHIPS: &[(&str, &str)] = &[
+    ("Symbols", "Go to Symbol in Workspace"),
+    ("Search", "Search: Find in Files"),
+    ("Changes", "View: Show Changes"),
+    ("Terminal", "Terminal: Focus Terminal"),
+];
+const WELCOME_CHIPS_NO_FOLDER: &[(&str, &str)] = &[("Terminal", "Terminal: Focus Terminal"), ("Commands", "Commands")];
 
 /// A randomised hue (0–360°) for the frame gradient, seeded per window from
 /// the clock, pid and workspace path (xorshift64*) so each launch tints the
@@ -1757,7 +1856,7 @@ impl AppView {
                 }
             }
             Target::Cmd(i) => {
-                if let Some(&(name, _)) = COMMANDS.get(i) {
+                if let Some(&name) = COMMANDS.get(i) {
                     self.run_command(name, cx);
                 }
             }
@@ -1821,7 +1920,7 @@ impl AppView {
                 ("Split Terminal".into(), MenuAction::SplitTerminal(leaf_id)),
                 ("Kill Terminal".into(), MenuAction::KillTerminal(n)),
                 ("—".into(), MenuAction::HidePanel),
-                (format!("Hide Terminal Panel   {}", key_label("⌘J")), MenuAction::HidePanel),
+                (format!("Hide Terminal Panel   {}", shortcut("View: Toggle Terminal Panel")), MenuAction::HidePanel),
             ],
             Some(active) => {
                 let mut v = vec![
@@ -1855,7 +1954,7 @@ impl AppView {
 
     fn settings_menu_items(&self) -> Vec<(String, MenuAction)> {
         let mut v = vec![
-            (format!("Command Palette…   {}", key_label("⌘⇧P")), MenuAction::Palette),
+            (format!("Command Palette…   {}", shortcut("Commands")), MenuAction::Palette),
             ("—".into(), MenuAction::HidePanel),
         ];
         for n in Syntax::theme_names() {
@@ -1863,19 +1962,19 @@ impl AppView {
             v.push((format!("{mark}{n}"), MenuAction::SetTheme(n)));
         }
         v.push(("—".into(), MenuAction::HidePanel));
-        v.push((format!("Hide Navigator   {}", key_label("⌘B")), MenuAction::HideNav));
+        v.push((format!("Hide Navigator   {}", shortcut("View: Toggle Navigator")), MenuAction::HideNav));
         v.push((
             if self.settings.nav_left { "Dock Navigator Right".into() } else { "Dock Navigator Left".into() },
             if self.settings.nav_left { MenuAction::DockNavRight } else { MenuAction::DockNavLeft },
         ));
         v.push((
-            format!("{} Terminal Panel   {}", if self.panel_visible() { "Hide" } else { "Show" }, key_label("⌘J")),
+            format!("{} Terminal Panel   {}", if self.panel_visible() { "Hide" } else { "Show" }, shortcut("View: Toggle Terminal Panel")),
             MenuAction::TogglePanel,
         ));
         v.push((if self.settings.minimap { "Hide Minimap".into() } else { "Show Minimap".into() }, MenuAction::ToggleMinimap));
         v.push(("—".into(), MenuAction::HidePanel));
-        v.push((format!("Zoom In   {}", key_label("⌘=")), MenuAction::ZoomIn));
-        v.push((format!("Zoom Out   {}", key_label("⌘-")), MenuAction::ZoomOut));
+        v.push((format!("Zoom In   {}", shortcut("View: Zoom In (editor font)")), MenuAction::ZoomIn));
+        v.push((format!("Zoom Out   {}", shortcut("View: Zoom Out (editor font)")), MenuAction::ZoomOut));
         v.push(("Reset Layout".into(), MenuAction::ResetLayout));
         v
     }
@@ -2393,7 +2492,7 @@ impl AppView {
                         }
                     });
                 })
-                .tooltip(move |_, cx| tooltip_any(format!("Go Back ({})", key_label(if MAC { "⌃-" } else { "Alt+←" })), th_back.clone(), cx));
+                .tooltip(move |_, cx| tooltip_any(format!("Go Back ({})", shortcut("Go Back")), th_back.clone(), cx));
             let e = entity.clone();
             let th_fwd = th.clone();
             let fwd_btn = div()
@@ -2416,7 +2515,7 @@ impl AppView {
                         }
                     });
                 })
-                .tooltip(move |_, cx| tooltip_any(format!("Go Forward ({})", key_label(if MAC { "⌃⇧-" } else { "Alt+→" })), th_fwd.clone(), cx));
+                .tooltip(move |_, cx| tooltip_any(format!("Go Forward ({})", shortcut("Go Forward")), th_fwd.clone(), cx));
             tabbar = tabbar.child(div().absolute().left(px(btn_left)).top(px((TAB_BAR_H - 22.0) / 2.0)).flex().gap(px(2.)).child(back_btn).child(fwd_btn));
         }
 
@@ -2600,7 +2699,7 @@ impl AppView {
                             cx.notify();
                         });
                     })
-                    .tooltip(move |_, cx| tooltip_any(format!("Show Navigator ({})", key_label("⌘B")), th2.clone(), cx)),
+                    .tooltip(move |_, cx| tooltip_any(format!("Show Navigator ({})", shortcut("View: Toggle Navigator")), th2.clone(), cx)),
             );
         }
         if toolbar_w(active_tab.as_ref()) > 0.0 {
@@ -2608,7 +2707,7 @@ impl AppView {
                 Some(Tab::Terminal(_)) => {
                     let e = entity.clone();
                     tabbar = tabbar.child(
-                        icons::icon_button(("tabbar-new-term", leaf_id), icons::ADD, &format!("New Terminal ({})", key_label("⌃⇧`")), &th, 24.0, 16.0, false)
+                        icons::icon_button(("tabbar-new-term", leaf_id), icons::ADD, &format!("New Terminal ({})", shortcut("Terminal: New Terminal")), &th, 24.0, 16.0, false)
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -3206,8 +3305,8 @@ impl AppView {
     fn nav_rail(&mut self, th: &Theme, entity: &Entity<AppView>) -> AnyElement {
         let n_changes = self.review.repo.as_ref().map(|r| r.entries.len()).unwrap_or(0);
         let items: [(View, char, String); 3] = [
-            (View::Explorer, icons::FILES, format!("Files ({})", key_label("⌘⇧E"))),
-            (View::Scm, icons::SOURCE_CONTROL, format!("Changes ({})", key_label("⌘⇧G"))),
+            (View::Explorer, icons::FILES, format!("Files ({})", shortcut("View: Show Files"))),
+            (View::Scm, icons::SOURCE_CONTROL, format!("Changes ({})", shortcut("View: Show Changes"))),
             (View::Outline, icons::LIST_TREE, "Outline — symbols in this file".into()),
         ];
         let left = self.settings.nav_left;
@@ -3299,7 +3398,7 @@ impl AppView {
                 wrap = wrap.child(bar);
             }
             wrap = wrap.child(
-                icons::icon_button("nav-search", icons::SEARCH, &format!("Find in Files ({})", key_label("⌘⇧F")), th, 32.0, 17.0, on)
+                icons::icon_button("nav-search", icons::SEARCH, &format!("Find in Files ({})", shortcut("Search: Find in Files")), th, 32.0, 17.0, on)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| a.open_search_tab(cx));
@@ -3312,7 +3411,7 @@ impl AppView {
             let panel_on = self.panel_visible();
             let e = entity.clone();
             rail = rail.child(
-                icons::icon_button("rail-term", icons::TERMINAL, &format!("Toggle Terminal Panel ({})", key_label("⌘J")), th, 32.0, 17.0, panel_on)
+                icons::icon_button("rail-term", icons::TERMINAL, &format!("Toggle Terminal Panel ({})", shortcut("View: Toggle Terminal Panel")), th, 32.0, 17.0, panel_on)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| a.toggle_panel(cx));
@@ -3674,7 +3773,7 @@ impl AppView {
         // (id, icon, label, sublabel, keys, kind) — kind: 1 open folder, 2 open file.
         if no_folder {
             let cards: [(&'static str, char, &str, &str, &str, u8); 2] = [
-                ("welcome-field", icons::FOLDER, "Open Folder…", "Open a whole workspace", "⌘O", 1),
+                ("welcome-field", icons::FOLDER, "Open Folder…", "Open a whole workspace", shortcut("File: Open Folder…"), 1),
                 ("welcome-open-file", icons::FILE, "Open File…", "Its folder becomes the workspace", "", 2),
             ];
             let mut row = div().flex().gap(px(12.)).w_full();
@@ -3731,7 +3830,7 @@ impl AppView {
                             .border_color(if primary { mul_alpha(th.badge_fg, 0.35) } else { th.border })
                             .text_size(px(11.5))
                             .text_color(if primary { th.badge_fg } else { th.dim })
-                            .child(key_label(keys)),
+                            .child(keys),
                     );
                 }
                 row = row.child(card.on_click(move |_, _, cx| {
@@ -3775,7 +3874,7 @@ impl AppView {
                             .border_color(th.border)
                             .text_size(px(11.5))
                             .text_color(th.dim)
-                            .child(key_label("⌘P")),
+                            .child(shortcut("Go to File")),
                     )
                     .on_click(move |_, _, cx| {
                         let _ = e.update(cx, |a, cx| a.open_palette("", cx));
@@ -3783,18 +3882,10 @@ impl AppView {
             );
         }
         col = col.child(div().h(px(14.)).flex_none());
-        let chips: &[(&str, &str, &str)] = if no_folder {
-            &[("⌃`", "Terminal", "Terminal: New Terminal"), ("⌘⇧P", "Commands", "Commands")]
-        } else {
-            &[
-                ("⌘T", "Symbols", "Go to Symbol in Workspace"),
-                ("⌘⇧F", "Search", "Search: Find in Files"),
-                ("⌘⇧G", "Changes", "View: Show Changes"),
-                ("⌃`", "Terminal", "Terminal: New Terminal"),
-            ]
-        };
+        let chips = if no_folder { WELCOME_CHIPS_NO_FOLDER } else { WELCOME_CHIPS };
         let mut chip_row = div().flex().flex_wrap().gap(px(8.));
-        for (i, &(keys, label, cmd)) in chips.iter().enumerate() {
+        for (i, &(label, cmd)) in chips.iter().enumerate() {
+            let keys = shortcut(cmd);
             let e = entity.clone();
             let cmd = cmd.to_string();
             chip_row = chip_row.child(
@@ -3824,7 +3915,7 @@ impl AppView {
                             .border_color(th.border)
                             .text_size(px(11.))
                             .text_color(th.dim)
-                            .child(key_label(keys)),
+                            .child(keys),
                     )
                     .child(div().text_size(px(12.5)).text_color(th.text_ui).child(label.to_string()))
                     .on_click(move |_, _, cx| {
@@ -4758,7 +4849,7 @@ impl Render for AppView {
 
         // palette overlay
         if self.palette.open {
-            let src = Sources { files: &self.files, index: &self.index, index_ready: self.index_ready, commands: COMMANDS, recent: &self.recent };
+            let src = Sources { files: &self.files, index: &self.index, index_ready: self.index_ready, commands: commands_with_keys(), recent: &self.recent };
             let top = (f32::from(window.bounds().size.height) * 0.16).clamp(40.0, 180.0);
             let pal_el = self.palette.element(&th, &src, top, &entity, window, cx);
             root_el = root_el.child(pal_el);
@@ -4775,9 +4866,9 @@ impl Render for AppView {
         if self.all_tabs().is_empty() {
             let hints = format!(
                 "{} find a file  ·  {} commands  ·  {} new window",
-                key_label("⌘P"),
-                key_label("⌘⇧P"),
-                key_label("⌘⇧N")
+                shortcut("Go to File"),
+                shortcut("Commands"),
+                shortcut("File: New Window")
             );
             root_el = root_el.child(
                 div()
@@ -4811,15 +4902,31 @@ impl Render for AppView {
 
 /// Register all key bindings (editor/input/terminal/app contexts).
 pub fn bind_keys(cx: &mut GpuiApp) {
+    cx.bind_keys(keymap(MAC).0);
+}
+
+/// One key binding as written: keystroke spec, action and context.
+struct KeyDef {
+    keys: String,
+    action: Box<dyn gpui::Action>,
+    ctx: Option<&'static str>,
+}
+
+/// The keymap for macOS (`mac`) or other platforms, as GPUI bindings plus the
+/// specs they were made from (the source for shortcut labels).
+fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
     use crate::editor::*;
     use crate::input::*;
-    let p = if MAC { "cmd" } else { "ctrl" };
-    let w = if MAC { "alt" } else { "ctrl" };
+    let p = if mac { "cmd" } else { "ctrl" };
+    let w = if mac { "alt" } else { "ctrl" };
     let mut bindings: Vec<KeyBinding> = vec![];
+    let mut defs: Vec<KeyDef> = vec![];
     macro_rules! bind {
-        ($key:expr, $action:expr, $ctx:expr) => {
-            bindings.push(KeyBinding::new(Box::leak($key.into_boxed_str()), $action, $ctx))
-        };
+        ($key:expr, $action:expr, $ctx:expr) => {{
+            let keys: String = $key;
+            defs.push(KeyDef { keys: keys.clone(), action: Box::new($action), ctx: $ctx });
+            bindings.push(KeyBinding::new(Box::leak(keys.into_boxed_str()), $action, $ctx))
+        }};
     }
     // ── editor context ──
     let ed = Some("SlateEditor");
@@ -4855,7 +4962,7 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("{w}-shift-right"), EdSelectWordRight, ed);
     bind!(format!("{w}-backspace"), EdWordBackspace, ed);
     bind!(format!("{w}-delete"), EdWordDelete, ed);
-    if MAC {
+    if mac {
         bind!(format!("{p}-up"), EdDocHome, ed);
         bind!(format!("{p}-down"), EdDocEnd, ed);
     }
@@ -4863,11 +4970,11 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("{p}-end"), EdDocEnd, ed);
     bind!(format!("{p}-shift-home"), EdSelectDocHome, ed);
     bind!(format!("{p}-shift-end"), EdSelectDocEnd, ed);
-    if MAC {
+    if mac {
         bind!(format!("{p}-shift-up"), EdSelectDocHome, ed);
         bind!(format!("{p}-shift-down"), EdSelectDocEnd, ed);
     }
-    if MAC {
+    if mac {
         bind!(format!("{p}-left"), EdHome, ed);
         bind!(format!("{p}-right"), EdEnd, ed);
         bind!(format!("{p}-backspace"), EdLineBackspace, ed);
@@ -4887,7 +4994,7 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("{p}-c"), EdCopy, ed);
     bind!(format!("{p}-x"), EdCut, ed);
     bind!(format!("{p}-v"), EdPaste, ed);
-    if !MAC {
+    if !mac {
         bind!("ctrl-y".to_string(), EdRedo, ed);
     }
     // ── single-line input context ──
@@ -4920,7 +5027,7 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     // ── terminal context ──
     // macOS: Cmd+V paste. Elsewhere Ctrl+Shift+V (plain Ctrl+V stays 0x16
     // for TUIs that use it, e.g. visual-block mode).
-    if MAC {
+    if mac {
         bind!(format!("{p}-v"), crate::terminal::TermPaste, Some("SlateTerminal"));
     } else {
         bind!("ctrl-shift-v".to_string(), crate::terminal::TermPaste, Some("SlateTerminal"));
@@ -4967,12 +5074,55 @@ pub fn bind_keys(cx: &mut GpuiApp) {
     bind!(format!("alt-{p}-f"), AppFindReplace, None);
     bind!(format!("{p}-shift-p"), AppCmdPalette, None);
     bind!(format!("{p}-q"), AppQuit, None);
-    if MAC {
+    if mac {
         bind!("ctrl-minus".to_string(), AppHistoryBack, None);
         bind!("ctrl-shift-minus".to_string(), AppHistoryFwd, None);
     } else {
         bind!("alt-left".to_string(), AppHistoryBack, Some("Slate"));
         bind!("alt-right".to_string(), AppHistoryFwd, Some("Slate"));
     }
-    cx.bind_keys(bindings);
+    (bindings, defs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_labels_format_per_platform() {
+        assert_eq!(format_keys("cmd-shift-r", true), "⇧⌘R");
+        assert_eq!(format_keys("ctrl-shift-r", false), "Ctrl+Shift+R");
+        assert_eq!(format_keys("alt-cmd-s", true), "⌥⌘S");
+        assert_eq!(format_keys("ctrl-minus", true), "⌃-");
+        assert_eq!(format_keys("alt-left", false), "Alt+←");
+        assert_eq!(format_keys("ctrl-shift-`", false), "Ctrl+Shift+`");
+        assert_eq!(format_keys("shift-f12", false), "Shift+F12");
+        assert_eq!(format_keys("f12", true), "F12");
+    }
+
+    #[test]
+    fn advertised_shortcuts_come_from_the_keymap() {
+        for mac in [true, false] {
+            let labels = shortcut_labels(mac);
+            let get = |c: &str| labels.get(c).cloned().unwrap_or_default();
+            // Every command with an action shows the key that actually runs it.
+            for &c in COMMANDS {
+                if command_action(c).is_some() {
+                    assert!(!get(c).is_empty(), "{c} has an action but no shortcut (mac={mac})");
+                }
+            }
+            // Regressions this replaced: ⌘T was advertised for symbols after it
+            // became "new tab"; Linux showed Ctrl+- for Back, bound to Alt+←.
+            let (p, back, new_term) = if mac { ("⌘", "⌃-", "⌃⇧`") } else { ("Ctrl+", "Alt+←", "Ctrl+Shift+`") };
+            assert_eq!(get("File: New Untitled Tab"), format!("{p}T"));
+            assert_eq!(get("Go to Symbol in Workspace"), if mac { "⇧⌘R".to_string() } else { "Ctrl+Shift+R".to_string() });
+            assert_eq!(get("Go Back"), back);
+            assert_eq!(get("Terminal: New Terminal"), new_term);
+            // Welcome chips name a command; their key is that command's shortcut.
+            for &(label, cmd) in WELCOME_CHIPS.iter().chain(WELCOME_CHIPS_NO_FOLDER) {
+                assert!(cmd == "Commands" || COMMANDS.contains(&cmd), "chip {label}: unknown command {cmd}");
+                assert!(!get(cmd).is_empty(), "chip {label} ({cmd}) has no shortcut (mac={mac})");
+            }
+        }
+    }
 }

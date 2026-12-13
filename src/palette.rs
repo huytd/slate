@@ -340,7 +340,7 @@ impl Palette {
                                 .bg(th.side)
                                 .text_size(px(11.5))
                                 .text_color(th.dim)
-                                .child(crate::app::key_label(&it.detail)),
+                                .child(it.detail.clone()),
                         );
                     }
                 } else if !it.detail.is_empty() {

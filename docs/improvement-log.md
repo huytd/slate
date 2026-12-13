@@ -4,6 +4,31 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 2: shortcut labels that match the keymap
+
+Proof: [`proof/round-2/`](proof/round-2/).
+
+**Problem.** Every shortcut label was hand-written (palette, welcome chips,
+menus, tooltips, the README) and had drifted from the keymap. The Welcome page
+offered "⌘T Symbols", but ⌘T opens a new tab (symbols are ⇧⌘R). On Linux the
+palette showed Go Back/Forward as Ctrl+- / Ctrl+Shift+-, but they are bound to
+Alt+← / Alt+→. The "⌃` Terminal" chip ran *New Terminal*, which is ⌃⇧`.
+
+**Change.** `keymap(mac)` builds the GPUI bindings and records each one's spec.
+`shortcut(command)` formats the first app-level binding of the command's action
+for the platform (Apple glyph order ⇧⌘R on macOS, Ctrl+Shift+R elsewhere).
+Every label now comes from it, so it cannot drift. The welcome chips are
+(label, command) pairs; the Terminal chip runs Focus Terminal (⌃`), which opens
+one if none exists. The README table is corrected.
+
+**Tests.** Label formatting on both platforms; every palette command with an
+action has a shortcut on both platforms; the three regressions above are pinned;
+every welcome chip names a known command with a shortcut. New
+`scripts/dev/ui-shots.sh` screenshots the Welcome page and palettes.
+
+**Results.** UI-only change; `check.sh` passes and no performance metric
+regressed (table in the PR).
+
 ## Round 1: typing in large files
 
 Machine: Intel Xeon @ 2.80GHz × 4 (cloud VM), Xvfb + lavapipe. Proof:
@@ -74,7 +99,6 @@ Candidates found while working. Pick from here, and add to it.
 
 | # | Area | Item | Evidence |
 |---|---|---|---|
-| B2 | usability | The Welcome page chip says "⌘T Symbols", but ⌘T now opens a new tab; workspace symbols moved to ⌘⇧R. The README key table also says ⌘T / ⌘R. | `app.rs` welcome `chips`; smoke test had to use Ctrl+Shift+R |
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B4 | perf | Idle CPU is non-zero with nothing happening (welcome page). Something repaints or polls continuously. | `app.idle_cpu` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
