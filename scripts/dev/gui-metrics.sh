@@ -8,6 +8,10 @@
 #   app.idle_frames.editor     editor frames in 5 s idle with a small file open
 #   app.key_latency.small      key press -> pixels on screen, ~800-line file (ms)
 #   app.key_latency.huge       key press -> pixels on screen, 125k-line file (ms)
+#   app.settle_frames.big      editor frames in the 5 s after typing a line
+#                              (1 s grace) mid-way through a 12k-line file
+#                              whose highlighting had finished
+#   app.settle_cpu.big         CPU use over those 5 s (%)
 # Rendering is software Vulkan (lavapipe), so absolute numbers overstate real
 # hardware costs, but they move with the app's own per-frame work.
 #
@@ -30,6 +34,7 @@ make_fixture "$FX"
 CORPUS=$("$HERE/corpus.sh")
 python3 -c "import sys; open(sys.argv[2],'w').write(open(sys.argv[1]).read()*10)" \
   "$CORPUS/gpui-0.3.0/src/window.rs" "$FX/huge.rs"
+cp "$CORPUS/gpui-0.3.0/src/window.rs" "$FX/big.rs"
 
 emit() { # name unit values...
   local name=$1 unit=$2; shift 2
@@ -54,7 +59,7 @@ key_latency() {
 count_since() { tail -n +"$(( $2 + 1 ))" "$1" | grep -c "$3" || true; }
 export RUST_LOG=${RUST_LOG:-warn,slate::frame=debug}  # render/frame trace for the idle counts
 
-startup=(); rss=(); idle=(); renders=(); edframes=(); small=(); huge=()
+startup=(); rss=(); idle=(); renders=(); edframes=(); small=(); huge=(); settle_frames=(); settle_cpu=()
 for i in $(seq "$RUNS"); do
   git -C "$FX" checkout -q -- . 2>/dev/null
   launch_slate "$BIN" "$FX" "$WORK/app.log" || exit 1
@@ -68,6 +73,14 @@ for i in $(seq "$RUNS"); do
   small+=("$(key_latency sessions.py 400)")
   sleep 3; n0=$(wc -l <"$WORK/app.log"); sleep 5
   edframes+=("$(count_since "$WORK/app.log" "$n0" "editor prepaint")")
+  # Settle: open the 12k-line file mid-way, let its first highlight finish
+  # (~8 s at one 4 ms slice per frame), type a line, then watch.
+  xdotool key ctrl+p; sleep 1; xdotool type --delay 30 big.rs; sleep 1; xdotool key Return; sleep 1
+  xdotool key ctrl+g; sleep 0.5; xdotool type 6000; xdotool key Return; sleep 14
+  xdotool type --delay 80 "let x = 1;"; sleep 1; n0=$(wc -l <"$WORK/app.log")
+  c0=$(cpu_ms "$SLATE_PID"); sleep 5; c1=$(cpu_ms "$SLATE_PID")
+  settle_frames+=("$(count_since "$WORK/app.log" "$n0" "editor prepaint")")
+  settle_cpu+=("$(awk -v a="$c0" -v b="$c1" 'BEGIN { printf "%.2f", (b - a) / 50 }')")
   huge+=("$(key_latency huge.rs 60000)")
   alive || { echo "app died during run $i" >&2; cat "$WORK/app.log" >&2; exit 1; }
   stop_slate
@@ -79,3 +92,5 @@ emit app.idle_renders renders "${renders[@]}"
 emit app.idle_frames.editor frames "${edframes[@]}"
 emit app.key_latency.small ms "${small[@]}"
 emit app.key_latency.huge ms "${huge[@]}"
+emit app.settle_frames.big frames "${settle_frames[@]}"
+emit app.settle_cpu.big pct "${settle_cpu[@]}"
