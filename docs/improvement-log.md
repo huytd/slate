@@ -4,14 +4,81 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 1: typing in large files
+
+Machine: Intel Xeon @ 2.80GHz × 4 (cloud VM), Xvfb + lavapipe. Proof:
+[`proof/round-1/`](proof/round-1/).
+
+**Problem.** In a 125k-line file, a key took 1.16 s to reach the screen
+(`app.key_latency.huge`). With continuous typing at 80 ms per key, the old
+build drew nothing at all until 12 s after the last key.
+
+**Causes found** (profiler, then the new `slate::frame` trace):
+
+1. Per-keystroke whole-file passes on the UI thread: outline symbols, bracket
+   depths, longest line, dirty check (`doc.keystroke_frame.huge` 270 ms).
+2. One scrollbar git marker quad per changed line: 127k quads per frame in an
+   untracked big file.
+3. The IME handler copied the whole document into a `String` several times
+   per key and scanned it from the start for UTF-16 offsets (12.8 ms per key).
+4. After an edit, the minimap re-highlighted its ~460 lines on every key, and
+   the viewport re-highlighted from the previous 64-line checkpoint, or 200
+   lines of approximate lead-in when no checkpoint was near (40–60 ms + 20 ms).
+   Frames took longer than the gap between keys, so the event loop never went
+   idle long enough to present one.
+
+**Changes.**
+
+- `Doc` keeps per-line caches (lengths, symbols, bracket depths) updated in
+  the one place text changes (`splice`); bracket depths extend lazily.
+- Scrollbar markers are merged into runs per pixel row (`scrollbar_mark_runs`).
+- IME offsets use the rope's O(log n) UTF-16 index.
+- `HlCache` keeps line tokens in a vector that edits splice, so tokens move
+  with their lines and are only marked stale. The viewport re-highlights from
+  the first stale line, starting at a parser state saved for the edited line.
+  The minimap shows stale tokens until background work refreshes them.
+
+**Tests added.** Random-edit equivalence for the line caches (12 seeds × 160
+ops + undo/redo) and for the highlighter (incremental vs from-scratch, viewport
+and after background work), stale-token shifting, the walk length per key
+(near and far from checkpoints), Doc-level highlighting through undo/redo, IME
+offsets vs the old string conversions, marker run coverage. Smoke: edit and
+save at line 100,000 of a 125k-line file.
+
+**Results** (median, baseline → after):
+
+| Metric | Before | After |
+|---|---:|---:|
+| `app.key_latency.huge` | 1,157 ms | 115 ms |
+| `app.key_latency.small` | 102 ms | 62 ms |
+| typing demo: screen caught up after last key | 12.1 s | 0.37 s |
+| `doc.keystroke_frame_minimap.huge` | 292 ms | 2.97 ms |
+| `doc.keystroke_frame.huge` | 270 ms | 2.85 ms |
+| `editor.ime_per_key.huge` | 12.8 ms | 2 µs |
+| `doc.symbols_rescan.huge` | 146 ms | 0.51 ms |
+
+`doc.undo_redo_25_groups.big` measured 97 → 101–107 µs across five runs; the
+undo path is unchanged apart from one emptiness check, so this is within VM
+noise for a 0.1 ms benchmark. Full table: [`proof/round-1/perf-compare.md`](proof/round-1/perf-compare.md).
+
+## Round 0: harness
+
+Made slate build, run and test on Linux (GPUI `x11`/`wayland` features,
+libghostty-vt from source, a PTY exit/output race that failed one test about
+half the time), and added the loop: `check.sh`, `perf.sh` with a pinned corpus,
+`perf-compare.py`, the GUI smoke test and key-latency probe.
+
 ## Backlog
 
 Candidates found while working. Pick from here, and add to it.
 
 | # | Area | Item | Evidence |
 |---|---|---|---|
-| B1 | perf | Each keystroke recomputes whole-file state on the UI thread: outline `symbols()` rescans every line, `bracket_depths` recomputes and the editor clones the whole `Vec` every frame, `longest_line` and `dirty()` are O(file). | `doc.keystroke_frame.huge`, `doc.*.huge` in perf.rs; `editor.rs` paint, `app.rs` outline refresh |
 | B2 | usability | The Welcome page chip says "⌘T Symbols", but ⌘T now opens a new tab; workspace symbols moved to ⌘⇧R. The README key table also says ⌘T / ⌘R. | `app.rs` welcome `chips`; smoke test had to use Ctrl+Shift+R |
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B4 | perf | Idle CPU is non-zero with nothing happening (welcome page). Something repaints or polls continuously. | `app.idle_cpu` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
+| B6 | perf/battery | After every edit, background highlighting re-parses from the edit to the end of the file (~65k lines at line 60k of the huge file), requesting a frame every 50 ms until done. Stop early once the parser state at a checkpoint matches the state from before the edit (shifted by the line delta). | `hl_work true` in the frame trace long after typing stops; `HlCache::work` |
+| B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
+| B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
+| B9 | measurement | `perf-compare.py` thresholds are too tight for sub-millisecond benchmarks on a shared VM (`doc.undo_redo_25_groups.big` swings ~10%); use repeated runs or a per-metric noise floor. | round 1 |
