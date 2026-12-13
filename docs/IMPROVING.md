@@ -26,11 +26,12 @@ On a clean tree at the commit you are starting from:
 
 ```bash
 scripts/dev/check.sh                 # build + unit tests x3 + GUI smoke test
-scripts/dev/perf.sh baseline         # -> target/perf/baseline.json
+scripts/dev/perf.sh baseline         # -> target/perf/baseline.json (a quick look)
 ```
 
 Do not start changing code until `check.sh` passes. If it doesn't, fixing it
-*is* the round.
+*is* the round. The baseline run is for orientation (which numbers are bad);
+the before/after verdict in step 5 comes from an interleaved A/B run.
 
 ## 2. Pick one area and write a plan
 
@@ -54,7 +55,7 @@ are about to change:
   must produce exactly what the slow path produced, across edits, undo/redo
   and boundaries.
 - **Performance**: if no benchmark in `src/perf.rs` measures the thing, add
-  one, and run it on the *old* code so the baseline has it too.
+  one in a separate commit *before* the change, so the A/B base has it too.
 - **Usability**: if a flow changes, add or adjust a step in
   `scripts/dev/smoke.sh`, checked by an observable effect (file contents,
   process state), not just a screenshot.
@@ -67,9 +68,16 @@ Keep the diff focused. Run `cargo test` often.
 
 ```bash
 scripts/dev/check.sh --out target/smoke/after      # must pass
-scripts/dev/perf.sh after
-scripts/dev/perf-compare.py target/perf/baseline.json target/perf/after.json
+scripts/dev/perf-ab.sh <base-commit>               # interleaved A/B, prints the table
 ```
+
+`perf-ab.sh` builds the base commit (the round's starting point, or the
+commit that added a new benchmark) and the working tree, then alternates their
+benchmarks and app metrics for 5 rounds (~25 minutes), so the machine's
+drifting speed hits both sides alike. A metric counts as changed only if the
+medians differ by the threshold *and* every new run beats every base run.
+Fewer than 5 runs a side never count: with 3, identical code "changes" one
+metric in ten by chance.
 
 Done means all of these hold:
 
@@ -84,7 +92,7 @@ If a metric regressed, fix it or explain the trade-off explicitly in the PR.
 One PR per round, from a `claude/…` branch. The description contains:
 
 1. the plan from step 2;
-2. the `perf-compare.py` table (baseline vs after);
+2. the `perf-ab.sh` table;
 3. the smoke report (`target/smoke/after/report.md`) plus screenshots or the
    `smoke.mp4` video, and before/after screenshots for UI changes.
 
@@ -117,11 +125,15 @@ the headline numbers, and new backlog items found along the way.
 
 ## Notes on measuring
 
-- Compare runs on the **same machine** only. The JSON records CPU, core count
-  and rustc version. `perf-compare.py` uses noise thresholds (5% for in-process,
-  15% for `app.*`) and requires the ranges not to overlap. On a shared VM,
-  sub-millisecond benchmarks can still swing ~10% between runs: rerun one
-  that is flagged before believing it.
+- Compare runs on the **same machine** only. The JSON records CPU and core count.
+- Prefer `perf-ab.sh` over comparing two `perf.sh` files. On this shared VM,
+  two `perf.sh` runs of identical code half an hour apart flagged 12 of 30
+  metrics as changed (round 2); a 5-round `perf-ab.sh` run of byte-identical
+  binaries flagged 1 of 32 (round 4, `doc.find_all.huge`). Its verdict:
+  medians differ by 5% (10% for `app.*`, and ≥ 0.5 points for CPU %) and the
+  5+5 run medians do not overlap (p ≈ 1/126 per metric under no change).
+  A lone flag on code the change cannot reach is most likely that 1/126:
+  say so in the PR rather than chasing it.
 - `app.*` metrics are measured under Xvfb with software Vulkan (lavapipe), so
   absolute CPU numbers are inflated by rendering. Relative changes are what count.
 - The benchmark corpus is pinned and checksummed (`scripts/dev/corpus.sh`).

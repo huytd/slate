@@ -14,9 +14,10 @@ cargo test
 
 Every change follows the improvement loop in `docs/IMPROVING.md`:
 baseline (`scripts/dev/check.sh` + `scripts/dev/perf.sh baseline`) → plan one
-area → tests first → implement → verify (`check.sh`, `perf.sh after`,
-`perf-compare.py`) → PR with the compare table, smoke report and
-screenshots/video under `docs/proof/<round>/` → log in `docs/improvement-log.md`.
+area → tests first → implement → verify (`check.sh`, then
+`scripts/dev/perf-ab.sh <base-commit>` for an interleaved before/after table)
+→ PR with the table, smoke report and screenshots/video under
+`docs/proof/<round>/` → log in `docs/improvement-log.md`.
 Pick work from that log's backlog.
 
 ## Gotchas
@@ -25,5 +26,7 @@ Pick work from that log's backlog.
   Ctrl+T opens a new tab.
 - `RUST_LOG=info` shows GPUI's logs (window/GPU selection). Errors from
   `detach_and_log_err` are only visible with a logger.
-- Benchmarks are `#[ignore]` tests in `src/perf.rs`; run them through `perf.sh`,
-  which supplies the pinned corpus.
+- Benchmarks are `#[ignore]` tests in `src/perf.rs`; run them through `perf.sh`
+  or `perf-ab.sh`, which supply the pinned corpus.
+- Don't edit a script under `scripts/dev/` while it is running: bash reads
+  scripts as it goes, and the run breaks.
