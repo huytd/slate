@@ -8,6 +8,8 @@
 #   app.idle_frames.editor     editor frames in 5 s idle with a small file open
 #   app.key_latency.small      key press -> pixels on screen, ~800-line file (ms)
 #   app.key_latency.huge       key press -> pixels on screen, 125k-line file (ms)
+#   app.find_latency.huge      the same with the find bar open (a query with no
+#                              matches: every edit searches the whole file again)
 #   app.settle_frames.big      editor frames in the 5 s after typing a line
 #                              (1 s grace) mid-way through a 12k-line file
 #                              whose highlighting had finished
@@ -59,7 +61,7 @@ key_latency() {
 count_since() { tail -n +"$(( $2 + 1 ))" "$1" | grep -c "$3" || true; }
 export RUST_LOG=${RUST_LOG:-warn,slate::frame=debug}  # render/frame trace for the idle counts
 
-startup=(); rss=(); idle=(); renders=(); edframes=(); small=(); huge=(); settle_frames=(); settle_cpu=()
+startup=(); rss=(); idle=(); renders=(); edframes=(); small=(); huge=(); find=(); settle_frames=(); settle_cpu=()
 for i in $(seq "$RUNS"); do
   git -C "$FX" checkout -q -- . 2>/dev/null
   launch_slate "$BIN" "$FX" "$WORK/app.log" || exit 1
@@ -82,6 +84,10 @@ for i in $(seq "$RUNS"); do
   settle_frames+=("$(count_since "$WORK/app.log" "$n0" "editor prepaint")")
   settle_cpu+=("$(awk -v a="$c0" -v b="$c1" 'BEGIN { printf "%.2f", (b - a) / 50 }')")
   huge+=("$(key_latency huge.rs 60000)")
+  xdotool key ctrl+f; sleep 1; xdotool type --delay 50 zq_not_here; sleep 1
+  xdotool mousemove --window "$SLATE_WIN" 500 500 click 1; sleep 1  # back into the text
+  find+=("$("$PY" "$HERE/keylatency.py" "$SLATE_WIN" --keys 12 --gap 0.6 | awk '/^median/ { print $2 }')")
+  xdotool key Escape
   alive || { echo "app died during run $i" >&2; cat "$WORK/app.log" >&2; exit 1; }
   stop_slate
 done
@@ -92,5 +98,6 @@ emit app.idle_renders renders "${renders[@]}"
 emit app.idle_frames.editor frames "${edframes[@]}"
 emit app.key_latency.small ms "${small[@]}"
 emit app.key_latency.huge ms "${huge[@]}"
+emit app.find_latency.huge ms "${find[@]}"
 emit app.settle_frames.big frames "${settle_frames[@]}"
 emit app.settle_cpu.big pct "${settle_cpu[@]}"
