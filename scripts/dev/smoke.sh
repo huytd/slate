@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# End-to-end smoke test of the real app under Xvfb: drives the main user
+# flows with the keyboard, checks each one by its effect (file contents on
+# disk, process still alive, no errors logged), and records screenshots and a
+# video for the PR.
+#
+#   scripts/dev/smoke.sh [--bin target/release/slate] [--out target/smoke/NAME] [--no-video]
+#
+# Exit status is non-zero if any step fails. Report: $OUT/report.md
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+source "$HERE/lib-gui.sh"
+
+BIN=$ROOT/target/release/slate
+OUT=$ROOT/target/smoke/$(date +%Y%m%d-%H%M%S)
+VIDEO=1
+while [ $# -gt 0 ]; do
+  case $1 in
+    --bin) BIN=$2; shift ;;
+    --out) OUT=$2; shift ;;
+    --no-video) VIDEO=0 ;;
+    *) echo "unknown arg $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -x "$BIN" ] || { echo "no binary at $BIN (cargo build --release)" >&2; exit 2; }
+rm -rf "$OUT"; mkdir -p "$OUT"
+FX=$OUT/workspace
+make_fixture "$FX"
+ensure_xvfb
+
+PASS=0; FAIL=0; ROWS=()
+record() { # record STATUS STEP SHOT DETAIL
+  local icon; [ "$1" = pass ] && { icon="✅"; PASS=$((PASS+1)); } || { icon="❌"; FAIL=$((FAIL+1)); }
+  ROWS+=("| $icon | $2 | $( [ -n "$3" ] && echo "\`$3\`" ) | $4 |")
+  printf '%s %-34s %s\n' "$icon" "$2" "$4"
+}
+check() { # check STEP SHOT DETAIL CMD... : CMD decides pass/fail
+  local step=$1 s=$2 detail=$3; shift 3
+  if ! alive; then record fail "$step" "$s" "app died"; return; fi
+  local deadline=$(( $(now_ms) + 5000 ))  # effects (saves, shell output) land asynchronously
+  until "$@"; do
+    if [ "$(now_ms)" -ge $deadline ]; then record fail "$step" "$s" "$detail"; return; fi
+    sleep 0.2
+  done
+  record pass "$step" "$s" "$detail"
+}
+key() { xdotool key --delay 40 "$@"; }
+typ() { xdotool type --delay 35 "$1"; }
+settle() { sleep "${1:-1}"; }
+
+if [ $VIDEO = 1 ]; then
+  ffmpeg -loglevel error -y -f x11grab -framerate 10 -video_size "${SCREEN%x*}" -i "$DISPLAY" \
+    -c:v libx264 -preset veryfast -pix_fmt yuv420p "$OUT/smoke.mp4" </dev/null &
+  FFMPEG=$!
+  settle 0.5
+fi
+
+launch_slate "$BIN" "$FX" "$OUT/app.log" || { record fail "launch" "" "no window"; }
+settle 3
+shot "$OUT/01-launch.png"
+check "launch (window mapped)" 01-launch.png "${STARTUP_MS}ms to window" true
+
+# 1. Go to file (Ctrl+P) and edit + save
+key ctrl+p; settle; typ "sessions"; settle; shot "$OUT/02-goto-file.png"; key Return; settle 1.5
+typ "# smoke-edit"; key Return; key ctrl+s; settle
+shot "$OUT/03-edit-save.png"
+check "go to file, type, save" 03-edit-save.png "sessions.py line 1 == '# smoke-edit'" \
+  bash -c "[ \"\$(head -1 '$FX/requests/sessions.py')\" = '# smoke-edit' ]"
+
+# 2. Go to workspace symbol (Ctrl+Shift+R)
+key ctrl+shift+r; settle; typ "Session"; settle; shot "$OUT/04-goto-symbol.png"; key Return; settle
+typ "SMOKESYM"; key ctrl+s; settle
+check "go to symbol" 04-goto-symbol.png "marker landed on 'class Session'" \
+  bash -c "grep -n SMOKESYM '$FX/requests/sessions.py' | grep -q 'class .*Session'"
+
+# 3. Go to line (Ctrl+G)
+key ctrl+g; settle; typ "20"; key Return; settle
+typ "#L20"; key ctrl+s; settle
+shot "$OUT/05-goto-line.png"
+check "go to line" 05-goto-line.png "line 20 starts with marker" \
+  bash -c "sed -n 20p '$FX/requests/sessions.py' | grep -q '^ *#L20'"
+
+# 4. Undo the last edit
+key ctrl+z; key ctrl+s; settle
+check "undo + save" "" "marker removed again" \
+  bash -c "! grep -q '#L20' '$FX/requests/sessions.py'"
+
+# 5. Find in files (Ctrl+Shift+F)
+key ctrl+shift+f; settle; typ "def merge_setting"; settle 2
+shot "$OUT/06-find-in-files.png"
+check "find in files" 06-find-in-files.png "no crash; see screenshot" true
+key Escape; settle 0.5
+
+# 6. Terminal (Ctrl+`)
+key ctrl+grave; settle 2.5
+typ "echo smoke-ok > terminal-ok.txt"; key Return; settle 1.5
+shot "$OUT/07-terminal.png"
+check "terminal runs a command" 07-terminal.png "terminal-ok.txt written in workspace" \
+  bash -c "grep -q smoke-ok '$FX/terminal-ok.txt' 2>/dev/null"
+
+# 7. Changes / review (Ctrl+Shift+G)
+key ctrl+shift+g; settle 2
+shot "$OUT/08-changes.png"
+check "changes panel" 08-changes.png "no crash; see screenshot" true
+
+ERRS=$(log_errors "$OUT/app.log")
+check "no errors logged" "" "$(echo "$ERRS" | grep -c . || true) error lines" test -z "$ERRS"
+
+stop_slate
+[ $VIDEO = 1 ] && { kill -INT "$FFMPEG" 2>/dev/null; wait "$FFMPEG" 2>/dev/null; }
+
+{
+  echo "# Smoke test: $PASS passed, $FAIL failed"
+  echo
+  echo "binary: \`${BIN#$ROOT/}\` · commit \`$(git -C "$ROOT" rev-parse --short HEAD)\`$(git -C "$ROOT" diff --quiet || echo ' (+ uncommitted changes)')"
+  echo
+  echo "| | Step | Screenshot | Check |"
+  echo "|---|---|---|---|"
+  printf '%s\n' "${ROWS[@]}"
+} > "$OUT/report.md"
+echo "report: $OUT/report.md"
+[ $FAIL = 0 ]
