@@ -32,7 +32,7 @@ from a find bar that key had opened.
 ("picker dismissed → find", "close tab → keys reach the next tab") fail on
 main and pass now. Smoke 16/16.
 
-**Results.** PERF_SUMMARY
+**Results.** 0 improved, 0 regressed, 39 unchanged (each change within its run-to-run noise; the change only runs when focus is lost, and the idle checks still show 0 renders and 0 frames).
 
 ## Requested: diff view by default; minimaps show changes
 

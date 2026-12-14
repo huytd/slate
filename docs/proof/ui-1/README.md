@@ -61,4 +61,4 @@ panel uses the same rule instead of always reactivating the last file (3).
 
 ## Speed
 
-[`perf-ab.md`](perf-ab.md): PERF_SUMMARY
+[`perf-ab.md`](perf-ab.md): 0 improved, 0 regressed, 39 unchanged (each change within its run-to-run noise; the change only runs when focus is lost, and the idle checks still show 0 renders and 0 frames).
