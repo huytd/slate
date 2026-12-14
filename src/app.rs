@@ -444,6 +444,28 @@ impl Node {
     }
 }
 
+/// Scroll state of one group's tab strip.
+struct TabStrip {
+    scroll: gpui::ScrollHandle,
+    /// The active tab and tab count it was last scrolled for.
+    shown: Option<(usize, usize)>,
+}
+
+/// Whether the tab strip should bring the active tab into view: when it
+/// changed, or tabs were opened or closed, since the strip was last shown.
+fn tab_strip_should_scroll(shown: Option<(usize, usize)>, active: usize, n: usize) -> bool {
+    shown != Some((active, n))
+}
+
+/// Whether tabs are hidden past the (left, right) edge of the strip, from
+/// last frame's layout: `view` is the strip, `first`/`last` the first and
+/// last tab before scrolling, `offset` the scroll offset (negative).
+fn tab_overflow(view: Bounds<Pixels>, first: Option<Bounds<Pixels>>, last: Option<Bounds<Pixels>>, offset: Point<Pixels>) -> (bool, bool) {
+    let (Some(first), Some(last)) = (first, last) else { return (false, false) };
+    let slack = px(0.5);
+    (first.left() + offset.x < view.left() - slack, last.right() + offset.x > view.right() + slack)
+}
+
 /// A fresh window's layout: just the welcome/editor pane. The terminal panel
 /// starts hidden (⌘J brings it back); no shell is spawned until then.
 fn default_layout() -> Node {
@@ -604,6 +626,8 @@ pub struct AppView {
     /// was focused when `render` first saw the request (None until then,
     /// Some(None) if nothing), and the frames left to try.
     focus_review: Option<(Option<Option<gpui::FocusHandle>>, u8)>,
+    /// Each group's tab strip scroll, keyed by leaf id.
+    tab_strips: HashMap<u64, TabStrip>,
     /// Last editor/terminal that actually held GPUI focus; restored when
     /// focus falls back to root/nothing (startup, pane close).
     last_focused: Option<LastFocus>,
@@ -738,6 +762,7 @@ impl AppView {
             focus_term: None,
             focus_editor_baseline: None,
             focus_review: None,
+            tab_strips: HashMap::new(),
             focus_term_baseline: None,
             last_focused: None,
             back: vec![],
@@ -2661,7 +2686,19 @@ impl AppView {
             tabbar = tabbar.child(div().absolute().left(px(btn_left)).top(px((TAB_BAR_H - 22.0) / 2.0)).flex().gap(px(2.)).child(back_btn).child(fwd_btn));
         }
 
-        let mut pills = div().id("tab-pills-scroll").flex_1().min_w_0().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll();
+        // The strip scrolls (wheel or trackpad) when tabs don't fit. It follows
+        // the active tab, and fades at an edge with tabs hidden past it.
+        let strip = self.tab_strips.entry(leaf_id).or_insert_with(|| TabStrip { scroll: gpui::ScrollHandle::new(), shown: None });
+        if tab_strip_should_scroll(strip.shown, active, tabs.len()) {
+            strip.scroll.scroll_to_item(active);
+            strip.shown = Some((active, tabs.len()));
+            // The scroll happens during layout; draw once more so the edge
+            // fades match where it ends up.
+            window.request_animation_frame();
+        }
+        let scroll = strip.scroll.clone();
+        let (hidden_left, hidden_right) = tab_overflow(scroll.bounds(), scroll.bounds_for_item(0), scroll.bounds_for_item(tabs.len().saturating_sub(1)), scroll.offset());
+        let mut pills = div().id(("tab-pills-scroll", leaf_id)).w_full().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll().track_scroll(&scroll);
         for (i, tab) in tabs.iter().enumerate() {
             let is_active = i == active;
             let (icon, label, col, italic, suffix, dirty) = self.tab_label(tab, is_active, dupes, cx);
@@ -2804,7 +2841,28 @@ impl AppView {
             }
             pills = pills.child(pill);
         }
-        tabbar = tabbar.child(pills);
+        let fade = |left: bool| {
+            let (from, to) = (th.window, gpui::transparent_black());
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(28.))
+                .when(left, |d| d.left_0())
+                .when(!left, |d| d.right_0())
+                .bg(gpui::linear_gradient(if left { 90. } else { 270. }, gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, 1.)))
+        };
+        let strip_el = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(pills)
+            .when(hidden_left, |d| d.child(fade(true)))
+            .when(hidden_right, |d| d.child(fade(false)));
+        tabbar = tabbar.child(strip_el);
 
         // right side of the tab bar
         if is_top_right && !self.nav_visible {
@@ -5274,6 +5332,32 @@ mod tests {
             *active = tabs.iter().position(|t| t == tab).unwrap();
         }
         n
+    }
+
+    #[test]
+    fn the_tab_strip_follows_the_active_tab() {
+        // First frame, another tab activated, tabs opened or closed: bring the
+        // active tab into view. Otherwise leave the user's own scrolling alone.
+        assert!(tab_strip_should_scroll(None, 0, 3));
+        assert!(!tab_strip_should_scroll(Some((2, 5)), 2, 5));
+        assert!(tab_strip_should_scroll(Some((2, 5)), 3, 5));
+        assert!(tab_strip_should_scroll(Some((2, 5)), 2, 6));
+        assert!(tab_strip_should_scroll(Some((2, 5)), 2, 4));
+    }
+
+    #[test]
+    fn tab_strip_overflow_shows_on_the_hidden_side() {
+        use gpui::{point, size};
+        let b = |x: f32, w: f32| Bounds::new(point(px(x), px(0.)), size(px(w), px(28.)));
+        let view = b(100., 400.); // 100..500
+        let (first, last) = (b(102., 80.), b(800., 80.)); // content 102..880
+        let at = |x: f32| point(px(x), px(0.));
+        assert_eq!(tab_overflow(view, Some(first), Some(last), at(0.)), (false, true));
+        assert_eq!(tab_overflow(view, Some(first), Some(last), at(-100.)), (true, true));
+        assert_eq!(tab_overflow(view, Some(first), Some(last), at(-380.)), (true, false));
+        // Everything fits; nothing laid out yet.
+        assert_eq!(tab_overflow(view, Some(first), Some(b(300., 80.)), at(0.)), (false, false));
+        assert_eq!(tab_overflow(view, None, None, at(0.)), (false, false));
     }
 
     #[test]

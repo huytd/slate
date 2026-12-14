@@ -127,6 +127,16 @@ key ctrl+w; settle; typ "#AFTERCLOSE"; key ctrl+s; settle; shot "$OUT/05e-after-
 check "close tab → keys reach the next tab" 05e-after-close.png "marker typed into sessions.py" \
   bash -c "grep -q '#AFTERCLOSE' '$FX/requests/sessions.py'"
 
+# 4f. More tabs than fit: the newest (active) tab is scrolled into view. Checked
+# by its highlight colour (list_sel, #333331) showing up in the tab bar.
+for f in models.py utils.py adapters.py auth.py cookies.py exceptions.py hooks.py structures.py status_codes.py compat.py certs.py help.py; do
+  key ctrl+p; settle 0.4; typ "$f"; settle 0.5; key Return; settle 0.5
+done
+settle; shot "$OUT/05f-many-tabs.png"
+ACTIVE_PX=$(convert "$OUT/05f-many-tabs.png" -crop 1300x20+82+48 +repage -fill white -opaque '#333331' -fill black +opaque white -format '%[fx:round(mean*w*h)]' info:)
+check "many tabs → active tab in view" 05f-many-tabs.png "$ACTIVE_PX px of the active tab's highlight in the tab bar" \
+  test "$ACTIVE_PX" -gt 500
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle
