@@ -4,6 +4,36 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Requested: diff view by default; minimaps show changes
+
+Proof: [`proof/diff-view/`](proof/diff-view/).
+
+**Request.** Open changed files as a diff instead of an editor with change
+markers, give the diff view a minimap, and show changes on the minimap as
+full-width bands, not small marks beside it.
+
+**Change.**
+- The review pane opens files as their diff (with `[` / `]` too); `i`, the
+  toolbar or a double-click switch to editing.
+- Review focus requests are applied in `render`. They were made from the
+  window's own event handlers, where updating the window fails, so they
+  were dropped and `n`/`p`/`v` went wherever focus had been. The old
+  default hid this by focusing an editor through a deferred request.
+- The diff view has the editor's minimap (2 px rows in syntax colours,
+  slider, click/drag to scroll), with added and deleted rows as full-width
+  bands. Code is clipped at it.
+- The editor's minimap draws changed lines across its full width (it drew
+  none before; the marks were the scrollbar's 3 px ticks): green added,
+  yellow modified, a red line for deletions.
+- The minimap's geometry and drawing are shared helpers in `editor.rs`.
+
+**Tests.** Band quads span the minimap's full width (editor and diff);
+minimap window and click-to-scroll maths. The smoke step now presses `v`
+in the freshly opened diff, and the file must be marked viewed. It fails
+on main (`v` is typed into the file) and passes now (14/14).
+
+**Results.** Perf A/B against main pending; table to follow in `proof/diff-view/perf-ab.md`.
+
 ## Round 8: new tabs get a name when saved; brackets type cleanly
 
 Proof: [`proof/round-8/`](proof/round-8/).

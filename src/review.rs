@@ -10,13 +10,13 @@ use gpui::{
     AnyElement, App as GpuiApp, Bounds, Context, Element, ElementId,
     Entity, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     PaintQuad, Pixels, Point, SharedString, ShapedLine, Style,
-    TextRun, UniformListScrollHandle, Window, div, fill, font, point, prelude::*, px, quad,
+    ContentMask, TextRun, UniformListScrollHandle, Window, div, fill, font, point, prelude::*, px, quad,
     relative, size, uniform_list,
 };
 
 use crate::app::AppView;
 use crate::diff::{self, FileDiff, Kind};
-use crate::editor::{Marker, metrics};
+use crate::editor::{MM_LINE_H, MM_W, Marker, MmBand, metrics, minimap_band_quad, minimap_first, minimap_scroll_for, minimap_slider, minimap_text};
 use crate::git::Repo;
 use crate::icons;
 use crate::input::{InputEvent, TextInput};
@@ -57,7 +57,9 @@ pub struct Review {
     syntax: Arc<Syntax>,
     // diff view state
     pub current: Option<usize>,
-    /// Show the working file editor inside the review pane instead of the diff.
+    /// Show the working file editor inside the review pane instead of the
+    /// diff. Off by default: a file opens as its diff, and `i` (or the
+    /// toolbar, or a double-click) switches to editing it.
     pub editing: bool,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -69,6 +71,9 @@ pub struct Review {
     pub last_line_h: f32,
     pub last_char_w: f32,
     pub last_gutter_w: f32,
+    /// Where the diff's minimap was last painted, and whether it is being dragged.
+    pub last_minimap: Option<Bounds<Pixels>>,
+    pub dragging_minimap: bool,
     // change tree
     collapsed: HashSet<String>,
     order: Vec<usize>,
@@ -180,7 +185,7 @@ impl Review {
             rx,
             syntax,
             current: None,
-            editing: true,
+            editing: false,
             scroll_y: 0.0,
             scroll_x: 0.0,
             active: None,
@@ -191,6 +196,8 @@ impl Review {
             last_line_h: 20.0,
             last_char_w: 7.0,
             last_gutter_w: 40.0,
+            last_minimap: None,
+            dragging_minimap: false,
             collapsed: HashSet::new(),
             order: vec![],
             tree: CDir::default(),
@@ -330,6 +337,24 @@ impl Review {
     /// A file was saved: its diff (and possibly the file list) changed.
     pub fn file_saved(&mut self) {
         self.refresh();
+    }
+
+    /// Whether `p` is on the diff's minimap.
+    pub fn on_minimap(&self, p: Point<Pixels>) -> bool {
+        self.last_minimap.is_some_and(|r| r.contains(&p))
+    }
+
+    /// Scroll the diff (of `n_rows` rows) so the row at height `p.y` of its
+    /// minimap is centred. `p` may be outside the minimap while dragging.
+    pub fn minimap_scroll_to(&mut self, p: Point<Pixels>, n_rows: usize) {
+        let (Some(mm), Some(b)) = (self.last_minimap, self.last_bounds) else { return };
+        let line_h = self.last_line_h.max(1.0);
+        let n = n_rows.max(1);
+        let cap = (f32::from(mm.bottom() - mm.top()) / MM_LINE_H).floor().max(1.0) as usize;
+        let max_y = (n as f32 - 3.0).max(0.0) * line_h;
+        let view_lines = (f32::from(b.bottom() - b.top()) / line_h).floor().max(1.0) as usize;
+        let mm_first = minimap_first(n, cap, self.scroll_y, max_y);
+        self.scroll_y = minimap_scroll_for(f32::from(p.y - mm.top()), mm_first, view_lines, line_h, max_y);
     }
 
     pub fn is_viewed(&self, idx: usize) -> bool {
@@ -817,6 +842,17 @@ pub struct DiffSnapshot {
     pub scroll_x: f32,
     pub active: Option<(usize, usize)>,
     pub fg: Col,
+    pub minimap: bool,
+}
+
+/// How a diff row shows in the minimap: added and deleted rows get a band
+/// across its full width.
+pub fn diff_minimap_band(kind: Kind, th: &Theme) -> Option<MmBand> {
+    match kind {
+        Kind::Ctx => None,
+        Kind::Add => Some(MmBand::Row(mul_alpha(th.git_added, 0.45))),
+        Kind::Del => Some(MmBand::Row(mul_alpha(th.git_deleted, 0.45))),
+    }
 }
 
 struct DiffElement {
@@ -827,6 +863,9 @@ struct DiffElement {
 struct DiffPrepaint {
     quads: Vec<PaintQuad>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
+    /// Code is clipped to this, so long lines stay off the minimap.
+    clip: Bounds<Pixels>,
+    minimap: Vec<PaintQuad>,
 }
 
 impl Element for DiffElement {
@@ -877,7 +916,7 @@ impl Element for DiffElement {
                 a.review.last_line_h = m.line_h;
                 a.review.last_char_w = m.char_w;
             });
-            return DiffPrepaint { quads, lines: draw_lines };
+            return DiffPrepaint { quads, lines: draw_lines, clip: bounds, minimap: vec![] };
         };
         if let Some(msg) = &fd.message {
             let run = TextRun { len: msg.len(), font: font(crate::icons::UI_FAMILY), color: th.dim, background_color: None, underline: None, strikethrough: None };
@@ -888,7 +927,7 @@ impl Element for DiffElement {
                 a.review.last_line_h = m.line_h;
                 a.review.last_char_w = m.char_w;
             });
-            return DiffPrepaint { quads, lines: draw_lines };
+            return DiffPrepaint { quads, lines: draw_lines, clip: bounds, minimap: vec![] };
         }
 
         // pending hunk scroll (needs line_h)
@@ -902,7 +941,6 @@ impl Element for DiffElement {
         let scroll_x = self.snap.scroll_x;
         let max_y = (fd.lines.len() as f32 - 3.0).max(0.0) * m.line_h;
         let view_h = f32::from(bounds.bottom() - bounds.top());
-        let _ = view_h;
         let scroll_y = scroll_y.clamp(0.0, max_y);
         let numw = fd.numw;
         let gutter_w = (2 * numw + 4) as f32 * m.char_w;
@@ -910,7 +948,11 @@ impl Element for DiffElement {
         let rows = (f32::from(bounds.bottom() - bounds.top()) / m.line_h) as usize + 2;
         let y0 = f32::from(bounds.top()) - (scroll_y - first as f32 * m.line_h);
         let code_x = f32::from(bounds.left()) + gutter_w + 6.0 - scroll_x;
-        let code_clip_right = f32::from(bounds.right());
+        let show_minimap = self.snap.minimap && f32::from(bounds.right() - bounds.left()) > 520.0;
+        let mm_rect = show_minimap.then(|| Bounds::from_corners(point(bounds.right() - px(MM_W), bounds.top()), bounds.bottom_right()));
+        let body_right = mm_rect.map(|r| r.left()).unwrap_or(bounds.right());
+        let body_w = body_right - bounds.left();
+        let code_clip_right = f32::from(body_right);
         let code_clip_left = f32::from(bounds.left()) + gutter_w;
 
         self.app.update(cx, |a, _| {
@@ -920,6 +962,7 @@ impl Element for DiffElement {
             a.review.last_char_w = m.char_w;
             a.review.last_gutter_w = gutter_w;
             a.review.scroll_y = scroll_y;
+            a.review.last_minimap = mm_rect;
         });
 
         let fg = self.snap.fg;
@@ -927,7 +970,7 @@ impl Element for DiffElement {
             let i = first + r;
             let Some(l) = fd.lines.get(i) else { break };
             let y = y0 + r as f32 * m.line_h;
-            let row_rect = Bounds::new(point(bounds.left(), px(y)), size(bounds.size.width, px(m.line_h)));
+            let row_rect = Bounds::new(point(bounds.left(), px(y)), size(body_w, px(m.line_h)));
             let (bg, word_c, gut) = match l.kind {
                 Kind::Ctx => (None, None, None),
                 Kind::Add => (Some(th.add_bg), Some(th.add_word), Some(th.add_gut)),
@@ -1011,7 +1054,27 @@ impl Element for DiffElement {
             draw_lines.push((point(px(code_x), px(y)), shaped));
         }
 
-        DiffPrepaint { quads, lines: draw_lines }
+        let mut minimap = vec![];
+        if let Some(r) = mm_rect {
+            let n = fd.lines.len().max(1);
+            let cap = (f32::from(r.bottom() - r.top()) / MM_LINE_H).floor().max(1.0) as usize;
+            let mm_first = minimap_first(n, cap, scroll_y, max_y);
+            let mm_last = (mm_first + cap).min(fd.lines.len());
+            minimap.push(fill(r, th.bg));
+            for (k, i) in (mm_first..mm_last).enumerate() {
+                if let Some(band) = diff_minimap_band(fd.lines[i].kind, th) {
+                    minimap.push(minimap_band_quad(band, r, f32::from(r.top()) + k as f32 * MM_LINE_H));
+                }
+            }
+            for (k, i) in (mm_first..mm_last).enumerate() {
+                let toks = fd.styles.get(i).and_then(|t| t.as_ref());
+                minimap_text(&mut minimap, r, f32::from(r.top()) + k as f32 * MM_LINE_H, &fd.lines[i].text, toks, fg);
+            }
+            let view_lines = (view_h / m.line_h).floor().max(1.0) as usize;
+            minimap.push(minimap_slider(r, first, mm_first, view_lines, th));
+        }
+        let clip = Bounds::from_corners(bounds.origin, point(body_right, bounds.bottom()));
+        DiffPrepaint { quads, lines: draw_lines, clip, minimap }
     }
 
     fn paint(
@@ -1029,8 +1092,13 @@ impl Element for DiffElement {
             window.paint_quad(q.clone());
         }
         let line_h = px((self.snap.font_size * 1.5).round());
-        for (origin, line) in &prepaint.lines {
-            let _ = line.paint(*origin, line_h, gpui::TextAlign::Left, None, window, cx);
+        window.with_content_mask(Some(ContentMask { bounds: prepaint.clip }), |window| {
+            for (origin, line) in &prepaint.lines {
+                let _ = line.paint(*origin, line_h, gpui::TextAlign::Left, None, window, cx);
+            }
+        });
+        for q in &prepaint.minimap {
+            window.paint_quad(q.clone());
         }
     }
 }
@@ -1039,4 +1107,21 @@ pub fn diff_element(snap: DiffSnapshot, app: Entity<AppView>) -> AnyElement {
     let el = DiffElement { snap, app };
     // wrap in a div so the element gets the flex space; element itself is w/h 100%
     div().size_full().flex().flex_col().child(el).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_minimap_marks_added_and_deleted_rows_across_its_width() {
+        let th = Theme::warm_dark();
+        assert_eq!(diff_minimap_band(Kind::Ctx, &th), None);
+        let (add, del) = (diff_minimap_band(Kind::Add, &th).unwrap(), diff_minimap_band(Kind::Del, &th).unwrap());
+        assert!(matches!(add, MmBand::Row(_)) && matches!(del, MmBand::Row(_)));
+        assert_ne!(add, del);
+        let r = Bounds::new(point(px(10.), px(0.)), size(px(72.), px(500.)));
+        let q = minimap_band_quad(add, r, 8.0);
+        assert_eq!(q.bounds.size.width, r.size.width);
+    }
 }

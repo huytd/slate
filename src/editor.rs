@@ -555,13 +555,10 @@ impl EditorView {
     fn minimap_to(&mut self, p: Point<Pixels>) {
         let Some(mm) = self.rects.minimap else { return };
         let n = self.doc.rope.len_lines().max(1);
-        let lh = 2.0f32;
-        let cap = (f32::from(mm.bottom() - mm.top()) / lh).floor().max(1.0) as usize;
+        let cap = (f32::from(mm.bottom() - mm.top()) / MM_LINE_H).floor().max(1.0) as usize;
         let max_y = ((n as f32 - 3.0).max(0.0)) * self.last_line_h;
-        let frac = if max_y > 0.0 { self.doc.scroll_y / max_y } else { 0.0 };
-        let mm_first = if n > cap { ((n - cap) as f32 * frac).round() as usize } else { 0 };
-        let line = mm_first as f32 + f32::from(p.y - mm.top()) / lh - self.view_lines as f32 / 2.0;
-        self.doc.scroll_y = (line * self.last_line_h).clamp(0.0, max_y);
+        let mm_first = minimap_first(n, cap, self.doc.scroll_y, max_y);
+        self.doc.scroll_y = minimap_scroll_for(f32::from(p.y - mm.top()), mm_first, self.view_lines, self.last_line_h, max_y);
     }
 
     // ── keyboard actions (ported key_press) ──────────────────────────────────────
@@ -812,7 +809,7 @@ impl EditorView {
         let digits = n_lines.to_string().len().max(3);
         let gutter_w = digits as f32 * m.char_w + 34.0;
         let show_minimap = ctx.minimap && f32::from(bounds.right() - bounds.left()) > 520.0;
-        let mm_w = if show_minimap { 72.0 } else { 0.0 };
+        let mm_w = if show_minimap { MM_W } else { 0.0 };
         let sb_w = 12.0;
         let text_rect = Bounds::from_corners(
             point(bounds.left() + px(gutter_w), bounds.top()),
@@ -1474,12 +1471,9 @@ impl EditorElement {
             let v = self.view.read(cx);
             (v.doc.rope.len_lines().max(1), v.last_line_h, v.doc.scroll_y, v.view_lines, v.last_first)
         };
-        let lh = 2.0f32;
-        let cw = 1.15f32;
-        let cap = (f32::from(r.bottom() - r.top()) / lh).floor().max(1.0) as usize;
+        let cap = (f32::from(r.bottom() - r.top()) / MM_LINE_H).floor().max(1.0) as usize;
         let max_y = ((n as f32 - 3.0).max(0.0)) * last_line_h.max(1.0);
-        let frac = if max_y > 0.0 { scroll_y / max_y } else { 0.0 };
-        let mm_first = if n > cap { ((n - cap) as f32 * frac).round() as usize } else { 0 };
+        let mm_first = minimap_first(n, cap, scroll_y, max_y);
         let mm_last = (mm_first + cap).min(n);
         let local_toks = if mm_first == last_first {
             toks.to_vec()
@@ -1487,51 +1481,21 @@ impl EditorElement {
             // Stale tokens are fine at 2px a line; exact ones arrive with background work.
             self.view.update(cx, |v, _| v.doc.hl.get_display(self.ctx.syntax.as_ref(), &v.doc.path.clone(), &v.doc.rope.clone(), mm_first, mm_last))
         };
-        let line_h = last_line_h.max(1.0);
-        for (k, l) in (mm_first..mm_last).enumerate() {
-            let y = f32::from(r.top()) + k as f32 * lh;
-            let text = self.view.read(cx).doc.line_string(l);
-            let mut col = 0usize;
-            let draw = |seg: &str, c: Col, col: &mut usize, quads: &mut Vec<PaintQuad>| {
-                for word in seg.split_inclusive(char::is_whitespace) {
-                    let w = word.trim_end();
-                    let len = w.chars().count();
-                    if len > 0 && *col < 60 {
-                        let x = f32::from(r.left()) + 4.0 + *col as f32 * cw;
-                        let wpx = (len.min(60 - *col) as f32 * cw).max(1.0);
-                        quads.push(fill(Bounds::new(point(px(x), px(y)), size(px(wpx), px(lh - 0.6))), mul_alpha(c, 0.55)));
-                    }
-                    *col += word.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
+        // Changed lines first, across the full width, so the text stays on top.
+        if let Some(mm) = &self.ctx.markers {
+            for (k, l) in (mm_first..mm_last).enumerate() {
+                if let Some(&mk) = mm.get(&l) {
+                    quads.push(minimap_band_quad(minimap_band_for(mk, th), r, f32::from(r.top()) + k as f32 * MM_LINE_H));
                 }
-            };
-            match local_toks.get(k) {
-                Some(Some(t)) => {
-                    let mut b = 0usize;
-                    for &(len, tok) in t.iter() {
-                        let e = (b + len as usize).min(text.len());
-                        if text.is_char_boundary(b) && text.is_char_boundary(e) {
-                            draw(&text[b..e], tok.color, &mut col, quads);
-                        }
-                        b = e;
-                    }
-                    // Tokens can be a frame stale while the line is being edited;
-                    // never slice the tail from the middle of a UTF-8 character.
-                    let mut b = b.min(text.len());
-                    while b < text.len() && !text.is_char_boundary(b) {
-                        b += 1;
-                    }
-                    if b < text.len() {
-                        draw(&text[b..], probe.fg, &mut col, quads);
-                    }
-                }
-                _ => draw(&text, probe.fg, &mut col, quads),
             }
         }
-        let first = (scroll_y / line_h).floor() as usize;
-        let sy = f32::from(r.top()) + first.saturating_sub(mm_first) as f32 * lh;
-        let slider = Bounds::new(point(r.left(), px(sy)), size(r.size.width, px(view_lines as f32 * lh)));
-        let c = if th.dark { alpha(hex(0xffffff), 14) } else { alpha(hex(0x000000), 10) };
-        quads.push(fill(slider, c));
+        for (k, l) in (mm_first..mm_last).enumerate() {
+            let y = f32::from(r.top()) + k as f32 * MM_LINE_H;
+            let text = self.view.read(cx).doc.line_string(l);
+            minimap_text(quads, r, y, &text, local_toks.get(k).and_then(|t| t.as_ref()), probe.fg);
+        }
+        let first = (scroll_y / last_line_h.max(1.0)).floor() as usize;
+        quads.push(minimap_slider(r, first, mm_first, view_lines, th));
     }
 }
 
@@ -1897,6 +1861,102 @@ pub fn open_find_on(entity: &Entity<EditorView>, replace: bool, cx: &mut App) {
     let _ = entity.update(cx, |v, cx| v.open_find(replace, cx));
 }
 
+// ── minimap (shared with the diff view) ──────────────────────────────────────────
+
+/// Height of one line in the minimap, and the minimap's width.
+pub const MM_LINE_H: f32 = 2.0;
+pub const MM_W: f32 = 72.0;
+const MM_CHAR_W: f32 = 1.15;
+const MM_COLS: usize = 60;
+
+/// First line the minimap shows. When the document is taller than the
+/// minimap, the minimap scrolls in step with the view, so its top and bottom
+/// line up with the document's when the view is at the top or the bottom.
+pub fn minimap_first(n_lines: usize, cap: usize, scroll_y: f32, max_y: f32) -> usize {
+    let frac = if max_y > 0.0 { (scroll_y / max_y).clamp(0.0, 1.0) } else { 0.0 };
+    if n_lines > cap { ((n_lines - cap) as f32 * frac).round() as usize } else { 0 }
+}
+
+/// Scroll offset that centres the view on the line `y` px below the top of a
+/// minimap that starts at `mm_first`.
+pub fn minimap_scroll_for(y: f32, mm_first: usize, view_lines: usize, line_h: f32, max_y: f32) -> f32 {
+    let line = mm_first as f32 + y / MM_LINE_H - view_lines as f32 / 2.0;
+    (line * line_h).clamp(0.0, max_y)
+}
+
+/// How a changed line shows in the minimap: a band across its full width
+/// (added or modified lines), or a line along the top of the row below lines
+/// that were deleted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MmBand {
+    Row(Col),
+    TopEdge(Col),
+}
+
+pub fn minimap_band_for(mk: Marker, th: &Theme) -> MmBand {
+    match mk {
+        Marker::Added => MmBand::Row(mul_alpha(th.git_added, 0.45)),
+        Marker::Modified => MmBand::Row(mul_alpha(th.git_modified, 0.45)),
+        Marker::DeletedAbove => MmBand::TopEdge(th.git_deleted),
+    }
+}
+
+/// Quads for a band on minimap row `y` (its top), spanning `r`'s width.
+pub fn minimap_band_quad(band: MmBand, r: Bounds<Pixels>, y: f32) -> PaintQuad {
+    let (h, c) = match band {
+        MmBand::Row(c) => (MM_LINE_H, c),
+        MmBand::TopEdge(c) => (1.0, c),
+    };
+    fill(Bounds::new(point(r.left(), px(y)), size(r.size.width, px(h))), c)
+}
+
+/// One line of text in the minimap at row `y`: a small block per word, in
+/// its token colour (`fg` where tokens are missing or stale).
+pub fn minimap_text(quads: &mut Vec<PaintQuad>, r: Bounds<Pixels>, y: f32, text: &str, toks: Option<&crate::syntax::LineToks>, fg: Col) {
+    let mut col = 0usize;
+    let draw = |seg: &str, c: Col, col: &mut usize, quads: &mut Vec<PaintQuad>| {
+        for word in seg.split_inclusive(char::is_whitespace) {
+            let w = word.trim_end();
+            let len = w.chars().count();
+            if len > 0 && *col < MM_COLS {
+                let x = f32::from(r.left()) + 4.0 + *col as f32 * MM_CHAR_W;
+                let wpx = (len.min(MM_COLS - *col) as f32 * MM_CHAR_W).max(1.0);
+                quads.push(fill(Bounds::new(point(px(x), px(y)), size(px(wpx), px(MM_LINE_H - 0.6))), mul_alpha(c, 0.55)));
+            }
+            *col += word.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
+        }
+    };
+    match toks {
+        Some(t) => {
+            let mut b = 0usize;
+            for &(len, tok) in t.iter() {
+                let e = (b + len as usize).min(text.len());
+                if text.is_char_boundary(b) && text.is_char_boundary(e) {
+                    draw(&text[b..e], tok.color, &mut col, quads);
+                }
+                b = e;
+            }
+            // Tokens can be a frame stale while the line is being edited;
+            // never slice the tail from the middle of a UTF-8 character.
+            let mut b = b.min(text.len());
+            while b < text.len() && !text.is_char_boundary(b) {
+                b += 1;
+            }
+            if b < text.len() {
+                draw(&text[b..], fg, &mut col, quads);
+            }
+        }
+        None => draw(text, fg, &mut col, quads),
+    }
+}
+
+/// The minimap's viewport slider: `view_lines` rows from the view's first line.
+pub fn minimap_slider(r: Bounds<Pixels>, first: usize, mm_first: usize, view_lines: usize, th: &Theme) -> PaintQuad {
+    let sy = f32::from(r.top()) + first.saturating_sub(mm_first) as f32 * MM_LINE_H;
+    let c = if th.dark { alpha(hex(0xffffff), 14) } else { alpha(hex(0x000000), 10) };
+    fill(Bounds::new(point(r.left(), px(sy)), size(r.size.width, px(view_lines as f32 * MM_LINE_H))), c)
+}
+
 /// Scrollbar overview marks, merged so the quad count is bounded by the
 /// scrollbar's height in pixels rather than by the number of marked lines (a
 /// new 100k-line file marks every line as added). Lines map to pixel rows as
@@ -1919,7 +1979,39 @@ pub fn scrollbar_mark_runs<K: Copy + Ord>(marks: impl Iterator<Item = (usize, K)
 
 #[cfg(test)]
 mod tests {
-    use super::{char_to_utf16, scrollbar_mark_runs, utf16_to_char};
+    use super::{Marker, MmBand, char_to_utf16, minimap_band_for, minimap_band_quad, minimap_first, minimap_scroll_for, scrollbar_mark_runs, utf16_to_char, MM_LINE_H};
+    use crate::theme::Theme;
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn change_markers_span_the_full_width_of_the_minimap() {
+        let th = Theme::warm_dark();
+        let r = Bounds::new(point(px(900.), px(40.)), size(px(72.), px(800.)));
+        for (mk, want_h) in [(Marker::Added, MM_LINE_H), (Marker::Modified, MM_LINE_H), (Marker::DeletedAbove, 1.0)] {
+            let q = minimap_band_quad(minimap_band_for(mk, &th), r, 100.0);
+            assert_eq!((q.bounds.origin.x, q.bounds.size.width), (r.left(), r.size.width), "{mk:?}");
+            assert_eq!((q.bounds.origin.y, q.bounds.size.height), (px(100.), px(want_h)), "{mk:?}");
+        }
+        assert!(matches!(minimap_band_for(Marker::Added, &th), MmBand::Row(_)));
+        assert_ne!(minimap_band_for(Marker::Added, &th), minimap_band_for(Marker::Modified, &th));
+    }
+
+    #[test]
+    fn minimap_scrolls_with_the_view_and_clicks_centre_the_line() {
+        // Shorter than the minimap: it never scrolls.
+        assert_eq!(minimap_first(100, 400, 500.0, 1940.0), 0);
+        // Taller: top at the top, bottom at the bottom, in step in between.
+        let (n, cap, max_y) = (1000, 400, 997.0 * 20.0);
+        assert_eq!(minimap_first(n, cap, 0.0, max_y), 0);
+        assert_eq!(minimap_first(n, cap, max_y, max_y), n - cap);
+        assert_eq!(minimap_first(n, cap, max_y / 2.0, max_y), 300);
+        assert_eq!(minimap_first(n, cap, max_y * 2.0, max_y), n - cap, "overscroll clamps");
+        // Clicking line 500's row (minimap at 300) centres line 500 in a 40-line view.
+        let y = (500 - 300) as f32 * MM_LINE_H;
+        assert_eq!(minimap_scroll_for(y, 300, 40, 20.0, max_y), (500.0 - 20.0) * 20.0);
+        assert_eq!(minimap_scroll_for(0.0, 0, 40, 20.0, max_y), 0.0, "clamped at the top");
+        assert_eq!(minimap_scroll_for(1e6, 600, 40, 20.0, max_y), max_y, "clamped at the bottom");
+    }
     use crate::input::{to_utf16_offset, to_utf8_offset};
     use ropey::Rope;
 
