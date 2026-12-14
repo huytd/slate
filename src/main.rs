@@ -8,6 +8,7 @@ mod editor;
 mod git;
 mod icons;
 mod input;
+mod markdown;
 mod palette;
 mod panels;
 #[cfg(test)]

@@ -116,6 +116,7 @@ pub const COMMANDS: &[&str] = &[
     "View: Dock Navigator Right",
     "View: Toggle Terminal Panel",
     "View: Toggle Minimap",
+    "Markdown: Toggle Preview",
     "View: Show Outline",
     "Terminal: New Terminal",
     "Terminal: Focus Terminal",
@@ -188,6 +189,7 @@ fn command_action(cmd: &str) -> Option<Box<dyn gpui::Action>> {
         "Go Forward" => Box::new(AppHistoryFwd),
         "Search: Find in Files" => Box::new(AppFindInFiles),
         "View: Show Files" => Box::new(AppShowFiles),
+        "Markdown: Toggle Preview" => Box::new(AppToggleMarkdown),
         "View: Show Changes" => Box::new(AppShowChanges),
         "View: Toggle Navigator" => Box::new(AppToggleNav),
         "View: Toggle Terminal Panel" => Box::new(AppTogglePanel),
@@ -215,7 +217,12 @@ fn shortcut_labels(mac: bool) -> HashMap<&'static str, String> {
         .chain(&["Commands"])
         .filter_map(|&c| {
             let action = command_action(c)?;
-            let def = defs.iter().find(|d| matches!(d.ctx, None | Some("Slate")) && d.action.partial_eq(action.as_ref()))?;
+            // An app-level binding if there is one, else the scoped one (the
+            // markdown toggle is bound in the editor and the markdown view only).
+            let def = defs
+                .iter()
+                .find(|d| matches!(d.ctx, None | Some("Slate")) && d.action.partial_eq(action.as_ref()))
+                .or_else(|| defs.iter().find(|d| d.action.partial_eq(action.as_ref())))?;
             Some((c, format_keys(&def.keys, mac)))
         })
         .collect()
@@ -553,6 +560,7 @@ gpui::actions!(
         AppFindInFile,
         AppFindReplace,
         AppCmdPalette,
+        AppToggleMarkdown,
     ]
 );
 
@@ -685,6 +693,8 @@ pub struct AppView {
     settings: Settings,
     docs: HashMap<PathBuf, Entity<EditorView>>,
     terms: HashMap<u32, Entity<TermView>>,
+    /// Markdown tabs' view mode and parse, by path.
+    md: HashMap<PathBuf, crate::markdown::Preview>,
     term_errors: HashMap<u32, String>,
     layout: Node,
     next_id: u64,
@@ -833,6 +843,7 @@ impl AppView {
             settings,
             docs: HashMap::new(),
             terms: HashMap::new(),
+            md: HashMap::new(),
             term_errors: HashMap::new(),
             layout,
             next_id,
@@ -1732,6 +1743,116 @@ impl AppView {
         cx.notify();
     }
 
+    /// Switch the active markdown tab between its source and its rendered
+    /// view, keeping the reading position: the view opens at the block
+    /// holding the caret, and the source comes back at the top block's line.
+    fn toggle_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.active_doc.clone().filter(|p| crate::markdown::is_markdown(p)) else {
+            self.status = Some(("Markdown preview: open a .md file first".into(), Instant::now()));
+            cx.notify();
+            return;
+        };
+        let Some(e) = self.docs.get(&p).cloned() else { return };
+        let syntax = self.syntax.clone();
+        let (dark, bg) = (self.theme.dark, css_hex(self.theme.side));
+        let pv = self.md.entry(p.clone()).or_default();
+        if pv.on {
+            let line = pv.source_line();
+            pv.on = false;
+            e.update(cx, |v, cx| {
+                v.doc.goto(line, 0);
+                cx.notify();
+            });
+        } else {
+            let doc = &e.read(cx).doc;
+            let line = doc.rope.char_to_line(doc.cursor.min(doc.rope.len_chars()));
+            pv.refresh(doc.version, || doc.rope.to_string(), &syntax, dark, &bg);
+            pv.on = true;
+            pv.caret_line = Some(line);
+            pv.show_block(crate::markdown::block_at_line(&pv.blocks, line));
+        }
+        self.focus_editor = Some(p);
+        cx.notify();
+    }
+
+    fn markdown_element(&mut self, p: &Path, cx: &mut Context<Self>) -> AnyElement {
+        let e = self.ensure_editor(p, cx);
+        let syntax = self.syntax.clone();
+        let (dark, bg) = (self.theme.dark, css_hex(self.theme.side));
+        let pv = self.md.entry(p.to_path_buf()).or_default();
+        {
+            let doc = &e.read(cx).doc;
+            pv.refresh(doc.version, || doc.rope.to_string(), &syntax, dark, &bg);
+        }
+        let app = cx.entity();
+        let (a1, a2) = (app.clone(), app);
+        let (p1, p2) = (p.to_path_buf(), p.to_path_buf());
+        let ctx = crate::markdown::Ctx {
+            th: self.theme.clone(),
+            font_size: self.settings.font_size,
+            path: p.to_path_buf(),
+            on_link: std::rc::Rc::new(move |dest, _w, cx| {
+                let _ = a1.update(cx, |a, cx| a.follow_markdown_link(&p1, &dest, cx));
+            }),
+            on_source: std::rc::Rc::new(move |line, _w, cx| {
+                let _ = a2.update(cx, |a, cx| a.markdown_source_at(&p2, line, cx));
+            }),
+        };
+        let focus = e.read(cx).focus_handle.clone();
+        crate::markdown::element(self.md.get(p).unwrap(), ctx, &focus)
+    }
+
+    /// Double-click in the rendered view: back to the source, at that block.
+    fn markdown_source_at(&mut self, p: &Path, line: usize, cx: &mut Context<Self>) {
+        if let Some(pv) = self.md.get_mut(p) {
+            pv.on = false;
+        }
+        if let Some(e) = self.docs.get(p).cloned() {
+            e.update(cx, |v, cx| {
+                v.doc.goto(line, 0);
+                cx.notify();
+            });
+        }
+        self.focus_editor = Some(p.to_path_buf());
+        cx.notify();
+    }
+
+    fn follow_markdown_link(&mut self, from: &Path, dest: &str, cx: &mut Context<Self>) {
+        use crate::markdown::Target;
+        match crate::markdown::link_target(dest, from) {
+            Target::Url(u) => cx.open_url(&u),
+            Target::Anchor(a) => {
+                if let Some(pv) = self.md.get(from)
+                    && let Some(i) = pv.heading(&a)
+                {
+                    pv.show_block(i);
+                }
+            }
+            Target::File(f, anchor) => {
+                if !f.is_file() {
+                    self.status = Some((format!("No such file: {}", self.rel(&f)), Instant::now()));
+                } else {
+                    self.open(&f, None, 0, true, cx);
+                    // A markdown file opens rendered too, at the anchor if any.
+                    if crate::markdown::is_markdown(&f) {
+                        let e = self.ensure_editor(&f, cx);
+                        let syntax = self.syntax.clone();
+                        let (dark, bg) = (self.theme.dark, css_hex(self.theme.side));
+                        let pv = self.md.entry(f.clone()).or_default();
+                        let doc = &e.read(cx).doc;
+                        pv.refresh(doc.version, || doc.rope.to_string(), &syntax, dark, &bg);
+                        pv.on = true;
+                        pv.caret_line = None;
+                        if let Some(i) = anchor.and_then(|a| pv.heading(&a)) {
+                            pv.show_block(i);
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn save_all(&mut self, cx: &mut Context<Self>) {
         let dirty: Vec<PathBuf> = self
             .docs
@@ -1749,6 +1870,7 @@ impl AppView {
         match tab {
             Tab::Editor(p) => {
                 self.docs.remove(p);
+                self.md.remove(p);
                 if self.active_doc.as_ref() == Some(p) {
                     self.active_doc = self.all_tabs().into_iter().find_map(|(_, t)| if let Tab::Editor(p) = t { Some(p) } else { None });
                 }
@@ -1832,6 +1954,7 @@ impl AppView {
             "View: Dock Navigator Left" => self.set_nav_side(true, cx),
             "View: Dock Navigator Right" => self.set_nav_side(false, cx),
             "View: Toggle Terminal Panel" => self.toggle_panel(cx),
+            "Markdown: Toggle Preview" => self.toggle_markdown(cx),
             "View: Toggle Minimap" => {
                 self.settings.minimap = !self.settings.minimap;
                 self.save_settings();
@@ -3130,7 +3253,25 @@ impl AppView {
                             }),
                     );
                 }
-                Some(_) => {
+                Some(t) => {
+                    if let Tab::Editor(p) = &t
+                        && crate::markdown::is_markdown(p)
+                    {
+                        let on = self.md.get(p).is_some_and(|m| m.on);
+                        let keys = shortcut("Markdown: Toggle Preview");
+                        let tip = if on { format!("Show Source ({keys})") } else { format!("Open Preview ({keys})") };
+                        let e = entity.clone();
+                        let p = p.clone();
+                        tabbar = tabbar.child(
+                            icons::icon_button(("tabbar-md", leaf_id), if on { icons::FILE_CODE } else { icons::EYE }, &tip, &th, 24.0, 16.0, on).on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = e.update(cx, |a, cx| {
+                                    a.active_doc = Some(p.clone());
+                                    a.toggle_markdown(cx);
+                                });
+                            }),
+                        );
+                    }
                     let e = entity.clone();
                     tabbar = tabbar.child(
                         div()
@@ -3223,6 +3364,7 @@ impl AppView {
     fn pane_content(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme.clone();
         match tab {
+            Tab::Editor(p) if self.md.get(p).is_some_and(|m| m.on) => self.markdown_element(p, cx),
             Tab::Editor(p) => {
                 let entity = self.ensure_editor(p, cx);
                 let markers = self.review.markers_for_path(p);
@@ -4792,6 +4934,7 @@ impl AppView {
             }
             AppAct::FindInFiles => self.focus_search(cx),
             AppAct::ShowFiles => self.show_view(View::Explorer),
+            AppAct::ToggleMarkdown => self.toggle_markdown(cx),
             AppAct::ShowChanges => self.show_view(View::Scm),
             AppAct::ToggleNav => self.nav_visible = !self.nav_visible,
             AppAct::TogglePanel => self.toggle_panel(cx),
@@ -4910,6 +5053,14 @@ enum AppAct {
     FindInFile,
     FindReplace,
     CmdPalette,
+    ToggleMarkdown,
+}
+
+/// `#rrggbb`, for colours handed to SVG (mermaid diagrams).
+fn css_hex(c: gpui::Hsla) -> String {
+    let c = gpui::Rgba::from(c);
+    let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
 }
 
 fn tilde(p: &Path) -> String {
@@ -5154,6 +5305,7 @@ impl Render for AppView {
         app_on!(AppFindRefs, AppAct::FindRefs);
         app_on!(AppFindInFiles, AppAct::FindInFiles);
         app_on!(AppShowFiles, AppAct::ShowFiles);
+        app_on!(AppToggleMarkdown, AppAct::ToggleMarkdown);
         app_on!(AppShowChanges, AppAct::ShowChanges);
         app_on!(AppToggleNav, AppAct::ToggleNav);
         app_on!(AppTogglePanel, AppAct::TogglePanel);
@@ -5503,6 +5655,9 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
     bind!("shift-f12".to_string(), AppFindRefs, None);
     bind!(format!("{p}-shift-f"), AppFindInFiles, None);
     bind!(format!("{p}-shift-e"), AppShowFiles, None);
+    // Markdown view mode. Scoped, so the terminal keeps Ctrl+Shift+V for paste.
+    bind!(format!("{p}-shift-v"), AppToggleMarkdown, Some("SlateEditor && !FindBar"));
+    bind!(format!("{p}-shift-v"), AppToggleMarkdown, Some("MarkdownPreview"));
     bind!(format!("{p}-shift-g"), AppShowChanges, None);
     bind!(format!("{p}-b"), AppToggleNav, None);
     bind!(format!("{p}-j"), AppTogglePanel, None);
@@ -5739,6 +5894,8 @@ mod tests {
             assert_eq!(get("Go to Symbol in Workspace"), if mac { "⇧⌘R".to_string() } else { "Ctrl+Shift+R".to_string() });
             assert_eq!(get("Go Back"), back);
             assert_eq!(get("Terminal: New Terminal"), new_term);
+            // Scoped to the editor and the markdown view, still advertised.
+            assert_eq!(get("Markdown: Toggle Preview"), if mac { "⇧⌘V".to_string() } else { "Ctrl+Shift+V".to_string() });
             // Welcome chips name a command; their key is that command's shortcut.
             for &(label, cmd) in WELCOME_CHIPS.iter().chain(WELCOME_CHIPS_NO_FOLDER) {
                 assert!(cmd == "Commands" || COMMANDS.contains(&cmd), "chip {label}: unknown command {cmd}");

@@ -295,3 +295,23 @@ fn perf_doc() {
         doc.version
     });
 }
+
+// ---------------------------------------------------------------------------
+// markdown view: parsing a long document and opening its rendered view
+
+#[test]
+#[ignore]
+fn perf_markdown() {
+    let root = need_corpus!();
+    let path = root.join("naga-27.0.3/CHANGELOG.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    info("markdown.changelog.blocks", crate::markdown::parse(&text).len());
+    bench("markdown.parse.changelog", 20, || crate::markdown::parse(&text).len());
+    // Opening the view: parse plus highlighting every fenced code block.
+    let syn = ready_syntax();
+    bench("markdown.open_view.changelog", 10, || {
+        let mut pv = crate::markdown::Preview::default();
+        pv.refresh(1, || text.clone(), &syn, true, "#202020");
+        pv.blocks.len()
+    });
+}

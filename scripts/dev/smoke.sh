@@ -148,6 +148,19 @@ check "editor menu → toggle comment" 05g-editor-menu.png "line 9 == '# import 
   bash -c "[ \"\$(sed -n 9p '$FX/requests/sessions.py')\" = '# import os' ]"
 key ctrl+z; key ctrl+s; settle
 
+# 4h. Markdown view: Ctrl+Shift+V renders README.md in place. Keys typed there
+# must not edit the file; double-clicking a block ("Requests is available on
+# PyPI:", source line 30) goes back to the source with the caret on its line.
+key ctrl+p; settle; typ "README.md"; settle; key Return; settle 1
+key ctrl+Home; settle
+key ctrl+shift+v; settle 1.5
+typ "zzz"; settle 0.5; shot "$OUT/05h-markdown-view.png"
+xdotool mousemove 400 771 click --repeat 2 --delay 80 1; settle 1.5
+typ "#MDV"; key ctrl+s; settle
+check "markdown view → double-click → source" 05h-markdown-view.png "no keys reached the file; line 30 starts with the marker" \
+  bash -c "! grep -q zzz '$FX/README.md' && sed -n 30p '$FX/README.md' | grep -q '^#MDV'"
+key ctrl+z; key ctrl+s; settle
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle

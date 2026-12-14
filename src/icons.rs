@@ -95,6 +95,7 @@ pub const PASS: char = '\u{e226}'; // circle-check
 
 static ICON_FAMILY: OnceLock<String> = OnceLock::new();
 static MONO_FAMILY: OnceLock<String> = OnceLock::new();
+static PROSE_FAMILY: OnceLock<String> = OnceLock::new();
 
 pub fn icon_family() -> SharedString {
     ICON_FAMILY.get().map(|s| SharedString::from(s.clone())).unwrap_or_else(|| "lucide".into())
@@ -102,6 +103,14 @@ pub fn icon_family() -> SharedString {
 
 pub fn mono_family() -> SharedString {
     MONO_FAMILY.get().map(|s| SharedString::from(s.clone())).unwrap_or_else(|| "Menlo".into())
+}
+
+/// The sans font for rendered markdown: the UI font where it has real bold
+/// and italic faces (macOS), else the first installed sans family that does.
+/// (GPUI's Linux UI font is IBM Plex Sans; where it is missing, the fallback
+/// renders **bold** and _italic_ as regular text.)
+pub fn prose_family() -> SharedString {
+    PROSE_FAMILY.get().map(|s| SharedString::from(s.clone())).unwrap_or_else(|| UI_FAMILY.into())
 }
 
 /// GPUI's name for the platform UI font (SF Pro on macOS).
@@ -306,6 +315,12 @@ pub fn setup_fonts(cx: &App) {
             .or_else(|| all.iter().find(|n| n.contains("Mono")).cloned())
             .unwrap_or_else(|| "Menlo".to_string());
         let _ = MONO_FAMILY.set(pick);
+    }
+    if !cfg!(target_os = "macos") {
+        let all = names(cx);
+        if let Some(f) = ["IBM Plex Sans", "Inter", "Noto Sans", "Ubuntu", "Cantarell", "Open Sans", "DejaVu Sans", "Liberation Sans", "Segoe UI"].iter().find(|n| all.contains(**n)) {
+            let _ = PROSE_FAMILY.set(f.to_string());
+        }
     }
     let _ = Path::new(""); // silence unused-import warnings on some paths
 }

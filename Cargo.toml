@@ -23,6 +23,8 @@ unicode-width = "0.2.3"
 env_logger = "0.11"
 log = "0.4"
 memchr = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 
 # GPUI ships windowing backends on Linux behind features; without them it is headless-only.
 [target.'cfg(target_os = "linux")'.dependencies]
