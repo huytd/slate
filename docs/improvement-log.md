@@ -4,6 +4,35 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## UI round 4: context menus
+
+Proof: [`proof/ui-4/`](proof/ui-4/).
+
+**Audit.**
+- No right-click menu in the editor.
+- Menus opened at the pointer even at the window's edges, so they ran off
+  it.
+- Menus ignored the keyboard, and Up/Enter edited the file underneath.
+- Shortcuts were padded into labels.
+- A tab's tooltip covered its own menu.
+
+**Change.**
+- Editor menu: Cut/Copy/Paste, Go to Definition, Find References, Toggle
+  Comment, Select All, with the editor's shortcuts.
+- `menu_origin` flips the menu left of or above the pointer when it doesn't
+  fit.
+- A keystroke interceptor gives an open menu Escape/Up/Down/Enter before key
+  bindings. A key-down listener is too late in GPUI: bindings dispatch
+  first.
+- Shortcuts are in a right-aligned column.
+- No tab tooltips while a menu is open.
+
+**Tests.** Four unit tests (placement, arrow keys, shortcut column, editor
+keys). A new smoke step toggles a comment through the menu with the
+keyboard: it fails on round 3 and passes now. Smoke 19/19.
+
+**Results.** PERF_SUMMARY
+
 ## UI round 3: find-in-files results read like code
 
 Proof: [`proof/ui-3/`](proof/ui-3/).
