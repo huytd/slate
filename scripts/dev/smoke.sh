@@ -137,6 +137,17 @@ ACTIVE_PX=$(convert "$OUT/05f-many-tabs.png" -crop 1300x20+82+48 +repage -fill w
 check "many tabs → active tab in view" 05f-many-tabs.png "$ACTIVE_PX px of the active tab's highlight in the tab bar" \
   test "$ACTIVE_PX" -gt 500
 
+# 4g. The editor's right-click menu, driven by the keyboard: right-click line 9
+# ("import os"), Up twice to "Toggle Comment", Enter. The keys must reach the
+# menu, not the editor (which would move the caret and insert a line).
+key ctrl+p; settle; typ "sessions.py"; settle; key Return; settle 1
+key ctrl+Home; settle
+xdotool mousemove 382 246 click 3; settle; key Up; key Up; settle 0.5; shot "$OUT/05g-editor-menu.png"
+key Return; settle; key ctrl+s; settle
+check "editor menu → toggle comment" 05g-editor-menu.png "line 9 == '# import os'" \
+  bash -c "[ \"\$(sed -n 9p '$FX/requests/sessions.py')\" = '# import os' ]"
+key ctrl+z; key ctrl+s; settle
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle

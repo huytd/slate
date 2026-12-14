@@ -227,6 +227,12 @@ pub fn shortcut(cmd: &str) -> &'static str {
     LABELS.get_or_init(|| shortcut_labels(MAC)).get(cmd).map(String::as_str).unwrap_or("")
 }
 
+/// This platform's shortcut for an editor action, as the editor binds it in
+/// `defs` ("" if unbound).
+fn editor_shortcut(defs: &[KeyDef], action: &dyn gpui::Action) -> String {
+    defs.iter().find(|d| d.ctx == Some("SlateEditor && !FindBar") && d.action.partial_eq(action)).map(|d| format_keys(&d.keys, MAC)).unwrap_or_default()
+}
+
 /// Palette commands with their shortcut labels.
 pub fn commands_with_keys() -> &'static [(&'static str, &'static str)] {
     static LIST: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
@@ -554,6 +560,62 @@ pub struct MenuState {
     pos: Point<Pixels>,
     items: Vec<(String, MenuAction)>,
     height: Option<f32>,
+    /// Item picked with the arrow keys (Enter runs it).
+    sel: Option<usize>,
+}
+
+const MENU_W: f32 = 230.0;
+const MENU_ITEM_H: f32 = 26.0;
+const MENU_SEP_H: f32 = 9.0;
+const MENU_PAD: f32 = 4.0;
+/// Separator label in a menu's item list.
+const MENU_SEP: &str = "—";
+
+/// A menu's size: fixed width; its items' height, or `list_h` for a
+/// scrolling list.
+fn menu_size(labels: &[&str], list_h: Option<f32>) -> gpui::Size<Pixels> {
+    let h = list_h.unwrap_or_else(|| labels.iter().map(|l| if *l == MENU_SEP { MENU_SEP_H } else { MENU_ITEM_H }).sum());
+    size(px(MENU_W), px(h + 2.0 * MENU_PAD + 2.0))
+}
+
+/// Where a menu opened at `pos` goes so all of it is on screen: it opens to
+/// the left of / above the pointer when there is no room to the right /
+/// below, and is pushed back inside the window as a last resort.
+fn menu_origin(pos: Point<Pixels>, menu: gpui::Size<Pixels>, view: gpui::Size<Pixels>) -> Point<Pixels> {
+    let m = px(4.);
+    let place = |p: Pixels, len: Pixels, room: Pixels| {
+        let p = if p + len > room - m { p - len } else { p };
+        p.min(room - m - len).max(m)
+    };
+    gpui::point(place(pos.x, menu.width, view.width), place(pos.y, menu.height, view.height))
+}
+
+/// The next item from `sel` going `down` (or up), skipping separators and
+/// wrapping around; the first (or last) item when nothing is picked yet.
+fn menu_step(labels: &[&str], sel: Option<usize>, down: bool) -> Option<usize> {
+    let n = labels.len();
+    let mut i = sel;
+    for _ in 0..n {
+        let next = match (i, down) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        };
+        if labels[next] != MENU_SEP {
+            return Some(next);
+        }
+        i = Some(next);
+    }
+    None
+}
+
+/// A menu label and its shortcut, written as "Label   Shortcut".
+fn split_shortcut(label: &str) -> (&str, Option<&str>) {
+    match label.split_once("   ") {
+        Some((l, k)) if !k.trim().is_empty() => (l, Some(k.trim())),
+        _ => (label, None),
+    }
 }
 
 #[derive(Clone)]
@@ -583,6 +645,7 @@ enum MenuAction {
     ToggleViewed(usize),
     RevertFile(usize),
     RevertHunk(usize, usize),
+    Editor(PathBuf, crate::editor::EdMenu),
 }
 
 struct DragSplit {
@@ -1259,6 +1322,10 @@ impl AppView {
             EditorEvent::Changed => {
                 let _ = p;
                 cx.notify();
+            }
+            EditorEvent::ContextMenu(pos) => {
+                let items = a.editor_menu_items(&p, cx);
+                a.open_menu(*pos, items, None, cx);
             }
         });
         self._subs.push(sub);
@@ -2076,8 +2143,53 @@ impl AppView {
     // ── menus ─────────────────────────────────────────────────────────────────────
 
     fn open_menu(&mut self, pos: Point<Pixels>, items: Vec<(String, MenuAction)>, height: Option<f32>, cx: &mut Context<Self>) {
-        self.menu = Some(MenuState { pos, items, height });
+        self.menu = Some(MenuState { pos, items, height, sel: None });
         cx.notify();
+    }
+
+    /// A key pressed while a menu is open. Returns true if the menu used it.
+    fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.menu.as_mut() else { return false };
+        match key {
+            "escape" => self.menu = None,
+            "up" | "down" => {
+                let labels: Vec<&str> = menu.items.iter().map(|(l, _)| l.as_str()).collect();
+                menu.sel = menu_step(&labels, menu.sel, key == "down");
+            }
+            "enter" => match menu.sel.and_then(|i| menu.items.get(i)).map(|(_, a)| a.clone()) {
+                Some(act) => self.apply_menu(act, cx),
+                None => return true,
+            },
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// The editor's right-click menu for the file at `path`.
+    fn editor_menu_items(&self, path: &Path, cx: &GpuiApp) -> Vec<(String, MenuAction)> {
+        use crate::editor::{EdCopy, EdCut, EdFindRefs, EdGotoDef, EdMenu, EdPaste, EdSelectAll, EdToggleComment};
+        let read_only = self.docs.get(path).is_some_and(|e| e.read(cx).doc.read_only);
+        let defs = keymap(MAC).1;
+        let item = |label: &str, action: &dyn gpui::Action, cmd: EdMenu| (format!("{label}   {}", editor_shortcut(&defs, action)), MenuAction::Editor(path.to_path_buf(), cmd));
+        let sep = || (MENU_SEP.to_string(), MenuAction::HidePanel);
+        let mut v = vec![];
+        if !read_only {
+            v.push(item("Cut", &EdCut, EdMenu::Cut));
+        }
+        v.push(item("Copy", &EdCopy, EdMenu::Copy));
+        if !read_only {
+            v.push(item("Paste", &EdPaste, EdMenu::Paste));
+        }
+        v.push(sep());
+        v.push(item("Go to Definition", &EdGotoDef, EdMenu::GotoDef));
+        v.push(item("Find References", &EdFindRefs, EdMenu::FindRefs));
+        v.push(sep());
+        if !read_only {
+            v.push(item("Toggle Comment", &EdToggleComment, EdMenu::ToggleComment));
+        }
+        v.push(item("Select All", &EdSelectAll, EdMenu::SelectAll));
+        v
     }
 
     fn group_menu_items(&self, leaf_id: u64) -> Vec<(String, MenuAction)> {
@@ -2200,6 +2312,12 @@ impl AppView {
         self.menu = None;
         match action {
             MenuAction::HidePanel => {}
+            MenuAction::Editor(p, cmd) => {
+                if let Some(e) = self.docs.get(&p).cloned() {
+                    e.update(cx, |v, cx| v.menu_command(cmd, cx));
+                    self.focus_editor = Some(p);
+                }
+            }
             MenuAction::SplitRight(leaf) => self.split_active_tab(leaf, Dir::Row, cx),
             MenuAction::SplitDown(leaf) => self.split_active_tab(leaf, Dir::Col, cx),
             MenuAction::CloseOthers(leaf) => {
@@ -2818,8 +2936,10 @@ impl AppView {
                     })
                 });
             }
-            // tooltip: editor path
-            if let Tab::Editor(p) = tab {
+            // tooltip: editor path (none while a menu is open: it would cover
+            // the tab's own menu)
+            if self.menu.is_some() {
+            } else if let Tab::Editor(p) = tab {
                 let tip = self.rel(p);
                 let th2 = th.clone();
                 pill = pill.tooltip(move |_, cx| tooltip_any(tip.clone(), th2.clone(), cx));
@@ -4414,19 +4534,21 @@ impl AppView {
         false
     }
 
-    fn menu_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn menu_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = &self.menu else { return div().into_any_element() };
         let th = self.theme.clone();
         let entity = cx.entity();
-        let pos = menu.pos;
         let items = menu.items.clone();
         let height = menu.height;
+        let sel = menu.sel;
+        let labels: Vec<&str> = items.iter().map(|(l, _)| l.as_str()).collect();
+        let pos = menu_origin(menu.pos, menu_size(&labels, height), window.viewport_size());
         let e_close = entity.clone();
         let mut container = div()
             .absolute()
             .left(pos.x)
             .top(pos.y)
-            .w(px(230.))
+            .w(px(MENU_W))
             .flex()
             .flex_col()
             .rounded(px(6.))
@@ -4442,20 +4564,26 @@ impl AppView {
                 });
             });
         let item_el = |label: &str, act: MenuAction, entity: Entity<AppView>, th: &Theme, off: usize| -> AnyElement {
-            if label == "—" {
+            if label == MENU_SEP {
                 return div().mx(px(6.)).my(px(4.)).h(px(1.)).bg(th.border).flex_none().into_any_element();
             }
             let e = entity.clone();
+            let (text, keys) = split_shortcut(label);
             div()
                 .id(("menu-item", off))
+                .h(px(MENU_ITEM_H))
+                .flex_none()
+                .flex()
+                .items_center()
                 .px(px(8.))
-                .py(px(4.))
                 .rounded(px(4.))
                 .text_size(px(13.))
                 .text_color(th.text_ui)
                 .cursor_pointer()
+                .when(sel == Some(off), |d| d.bg(th.list_sel))
                 .hover(|this| this.bg(th.hover))
-                .child(label.to_string())
+                .child(div().flex_1().min_w_0().truncate().child(text.to_string()))
+                .when_some(keys, |d, k| d.child(div().flex_none().ml(px(12.)).text_size(px(12.)).text_color(th.faint).child(k.to_string())))
                 .on_click(move |_, _, cx| {
                     let _ = e.update(cx, |a, cx| a.apply_menu(act.clone(), cx));
                 })
@@ -4469,7 +4597,7 @@ impl AppView {
                 let mut out = vec![];
                 for i in range {
                     let (label, act) = &items2[i];
-                    if label == "—" {
+                    if label == MENU_SEP {
                         out.push(div().id(format!("menu-sep-{i}")).mx(px(6.)).my(px(4.)).h(px(1.)).bg(th2.border).flex_none());
                         continue;
                     }
@@ -4486,6 +4614,7 @@ impl AppView {
                             .text_size(px(13.))
                             .text_color(th2.text_ui)
                             .cursor_pointer()
+                            .when(sel == Some(i), |d| d.bg(th2.list_sel))
                             .hover(|this| this.bg(th2.hover))
                             .child(SharedString::from(label.clone()))
                             .on_click(move |_, _, cx| {
@@ -4720,6 +4849,20 @@ impl Render for AppView {
         self.own_window = Some(window.window_handle());
         self.pump(cx);
         if !self.focus_lost_registered {
+            // An open menu takes Escape, the arrow keys and Enter before key
+            // bindings do (the editor's own Up/Down/Enter would win otherwise).
+            let me = cx.entity().downgrade();
+            let wid = window.window_handle().window_id();
+            let sub = cx.intercept_keystrokes(move |ev, window, cx| {
+                if window.window_handle().window_id() != wid || ev.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = ev.keystroke.key.clone();
+                if me.update(cx, |a, cx| a.menu_key(&key, cx)).unwrap_or(false) {
+                    cx.stop_propagation();
+                }
+            });
+            self._subs.push(sub);
             self.focus_lost_registered = true;
             let sub = cx.on_focus_lost(window, |this: &mut AppView, window, cx| {
                 let fh = this.root_focus.clone();
@@ -4912,6 +5055,7 @@ impl Render for AppView {
             .bg(frame_grad)
             .key_context("Slate")
             .track_focus(&self.root_focus)
+
             .text_size(px(13.))
             .text_color(th.text_ui)
             .font_family(crate::icons::UI_FAMILY);
@@ -5078,7 +5222,7 @@ impl Render for AppView {
         }
 
         // menu, dialogs, toast
-        root_el = root_el.child(self.menu_element(cx));
+        root_el = root_el.child(self.menu_element(window, cx));
         root_el = root_el.child(self.dialogs_element(cx));
         if let Some(t) = self.toast_element() {
             root_el = root_el.child(t);
@@ -5332,6 +5476,52 @@ mod tests {
             *active = tabs.iter().position(|t| t == tab).unwrap();
         }
         n
+    }
+
+    #[test]
+    fn menus_open_where_they_fit() {
+        use gpui::{point, size};
+        let view = size(px(1000.), px(800.));
+        let menu = size(px(230.), px(200.));
+        // Room to the right and below: at the pointer.
+        assert_eq!(menu_origin(point(px(100.), px(100.)), menu, view), point(px(100.), px(100.)));
+        // Near the right edge: to the left of the pointer.
+        assert_eq!(menu_origin(point(px(900.), px(100.)), menu, view), point(px(670.), px(100.)));
+        // Near the bottom: above the pointer.
+        assert_eq!(menu_origin(point(px(100.), px(700.)), menu, view), point(px(100.), px(500.)));
+        // Taller than the room above and below: kept inside the window.
+        let tall = size(px(230.), px(700.));
+        assert_eq!(menu_origin(point(px(100.), px(400.)), tall, view), point(px(100.), px(4.)));
+        // Item heights: two items and a separator, plus padding and border.
+        assert_eq!(menu_size(&["Cut", MENU_SEP, "Copy"], None).height, px(26. + 9. + 26. + 10.));
+    }
+
+    #[test]
+    fn arrow_keys_walk_menu_items_past_separators() {
+        let items = ["Cut", "Copy", MENU_SEP, "Select All"];
+        assert_eq!(menu_step(&items, None, true), Some(0));
+        assert_eq!(menu_step(&items, None, false), Some(3));
+        assert_eq!(menu_step(&items, Some(1), true), Some(3));
+        assert_eq!(menu_step(&items, Some(3), false), Some(1));
+        assert_eq!(menu_step(&items, Some(3), true), Some(0));
+        assert_eq!(menu_step(&[MENU_SEP], None, true), None);
+    }
+
+    #[test]
+    fn the_editor_menu_shows_the_editors_own_keys() {
+        use crate::editor::{EdCopy, EdGotoDef, EdToggleComment};
+        let defs = keymap(MAC).1;
+        let p = if MAC { "⌘" } else { "Ctrl+" };
+        assert_eq!(editor_shortcut(&defs, &EdCopy), format!("{p}C"));
+        assert_eq!(editor_shortcut(&defs, &EdToggleComment), format!("{p}/"));
+        assert_eq!(editor_shortcut(&defs, &EdGotoDef), "F12");
+    }
+
+    #[test]
+    fn menu_labels_carry_their_shortcut() {
+        assert_eq!(split_shortcut("Zoom In   Ctrl+="), ("Zoom In", Some("Ctrl+=")));
+        assert_eq!(split_shortcut("Reset Layout"), ("Reset Layout", None));
+        assert_eq!(split_shortcut("Go to Definition   "), ("Go to Definition   ", None));
     }
 
     #[test]
