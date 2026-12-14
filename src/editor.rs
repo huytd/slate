@@ -202,6 +202,8 @@ pub struct EditorView {
     pub focus_handle: FocusHandle,
     last_bounds: Option<Bounds<Pixels>>,
     last_lines: Vec<ShapedLine>,
+    /// The scrollbar's change-marker runs for the current markers and size.
+    sb_marks: ScrollbarMarks,
     last_displays: Vec<DisplayLine>,
     last_first: usize,
     last_gutter_w: f32,
@@ -228,6 +230,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             last_bounds: None,
             last_lines: vec![],
+            sb_marks: ScrollbarMarks::default(),
             last_displays: vec![],
             last_first: 0,
             last_gutter_w: 0.0,
@@ -1369,13 +1372,9 @@ impl Element for EditorElement {
                     quads.push(fill(Bounds::new(point(px(x0), px(yy)), size(px(w), px(2.0))), col));
                 };
                 if let Some(mm) = &self.ctx.markers {
-                    let kind = |mk: &Marker| match mk {
-                        Marker::Added => 0u8,
-                        Marker::Modified => 1,
-                        Marker::DeletedAbove => 2,
-                    };
                     let sb_h = f32::from(sb.bottom() - sb.top());
-                    for (k, r0, r1) in scrollbar_mark_runs(mm.iter().map(|(&l, mk)| (l, kind(mk))), n_lines, sb_h) {
+                    let runs = self.view.update(cx, |v, _| v.sb_marks.runs(mm, n_lines, sb_h));
+                    for &(k, r0, r1) in runs.iter() {
                         let c = [th2.git_added, th2.git_modified, th2.git_deleted][k as usize];
                         let y = f32::from(sb.top()) + r0 as f32;
                         let h = (r1 - r0) as f32 + 2.0;
@@ -1895,6 +1894,22 @@ fn find_bar(entity: Entity<EditorView>, q: Entity<TextInput>, r: Entity<TextInpu
 
 pub fn open_find_on(entity: &Entity<EditorView>, replace: bool, cx: &mut App) {
     let _ = entity.update(cx, |v, cx| v.open_find(replace, cx));
+}
+
+/// The scrollbar's change-marker runs (see `scrollbar_mark_runs`), as painted
+/// every frame: kind 0 added, 1 modified, 2 deleted above.
+#[derive(Default)]
+pub struct ScrollbarMarks {}
+
+impl ScrollbarMarks {
+    pub fn runs(&mut self, markers: &Arc<HashMap<usize, Marker>>, n_lines: usize, height: f32) -> Arc<Vec<(u8, u32, u32)>> {
+        let kind = |mk: &Marker| match mk {
+            Marker::Added => 0u8,
+            Marker::Modified => 1,
+            Marker::DeletedAbove => 2,
+        };
+        Arc::new(scrollbar_mark_runs(markers.iter().map(|(&l, mk)| (l, kind(mk))), n_lines, height))
+    }
 }
 
 /// Scrollbar overview marks, merged so the quad count is bounded by the
