@@ -11,6 +11,7 @@ A small, fast native code editor written in Rust on [GPUI](https://crates.io/cra
 - **Drag-and-drop layout.** Every panel is a tab; drag tabs to split or stack. The layout is saved per workspace.
 - **Branch review.** Shows everything since the merge-base with your base branch — commits, staged, unstaged and untracked changes — with gutter markers in an editable view or a full unified diff.
 - **Navigator.** Files, Changes, Outline and Search in one dockable sidebar.
+- **Markdown view.** ⇧⌘V renders a `.md` tab in place: headings, lists and task lists, quotes, tables, syntax-coloured code, local images, and Mermaid diagrams (drawn natively, no browser). Links open files and jump to headings; double-click goes back to the source at that line.
 
 ## Build and run
 
@@ -48,6 +49,7 @@ bound on your platform, is in the command palette (⇧⌘P).
 | ⌘S, ⌘W | Save, close tab |
 | ⌘/ | Toggle comment |
 | ⌥↑ / ⌥↓ | Move line |
+| ⇧⌘V | Markdown: rendered view / source |
 
 ## Layout
 
@@ -59,6 +61,7 @@ src/
   syntax.rs, theme.rs    highlighting, colours
   symbols.rs             language table, ripgrep index, search
   palette.rs, panels.rs  command palette, file tree / outline / search views
+  markdown.rs            markdown view (pulldown-cmark, Mermaid via mermaid-rs-renderer)
   terminal.rs, terminal/ terminal UI + libghostty-vt FFI + PTY
   review.rs, git.rs, diff.rs   branch review
 ```

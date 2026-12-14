@@ -176,9 +176,29 @@ impl Syntax {
         self.theme.settings.foreground.map(conv_color).unwrap_or_else(|| Hsla::from(rgb(0xdcdfe4)))
     }
 
+    /// One-shot highlight of a markdown code block, by its fence's language
+    /// (`rust`, `py`, `console`, …).
+    pub fn highlight_code(&self, lang: &str, lines: &[&str]) -> Option<Vec<LineToks>> {
+        let lang = match lang.to_ascii_lowercase().as_str() {
+            "" => return None,
+            "console" | "shell" | "sh" | "zsh" | "shell-session" => "bash".to_string(),
+            "py" | "python3" => "python".to_string(),
+            "js" | "jsx" => "javascript".to_string(),
+            "ts" | "tsx" => "typescript".to_string(),
+            "yml" => "yaml".to_string(),
+            l => l.to_string(),
+        };
+        let syntax = self.set().find_syntax_by_token(&lang)?;
+        self.highlight_with(syntax, lines)
+    }
+
     /// One-shot highlight of a whole side of a diff (used by the review view).
     pub fn highlight_lines(&self, path: &str, lines: &[&str]) -> Option<Vec<LineToks>> {
         let syntax = self.find(Path::new(path), lines.first().copied().unwrap_or(""))?;
+        self.highlight_with(syntax, lines)
+    }
+
+    fn highlight_with(&self, syntax: &SyntaxReference, lines: &[&str]) -> Option<Vec<LineToks>> {
         let hl = Highlighter::new(&self.theme);
         let mut ps = ParseState::new(syntax);
         let mut hs = HighlightState::new(&hl, ScopeStack::new());
