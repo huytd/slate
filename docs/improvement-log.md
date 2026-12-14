@@ -4,6 +4,37 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Requested: markdown view mode, with Mermaid
+
+Proof: [`proof/markdown-view/`](proof/markdown-view/).
+
+**Change.**
+- Ctrl+Shift+V (⇧⌘V), the tab-bar eye button or "Markdown: Toggle Preview"
+  switches a `.md` tab between source and a rendered view, in place.
+- `src/markdown.rs` parses with pulldown-cmark into a flat list of blocks,
+  each with its source line.
+- The view is a virtualized GPUI list: headings, inline styles, links,
+  lists and task lists, quotes, coloured code, tables and local images.
+- ```` ```mermaid ```` fences are drawn natively (mermaid-rs-renderer → SVG →
+  GPUI), themed light or dark and cached by source.
+- Keeping your place:
+  - The view opens at the caret's block.
+  - Double-click goes back to the source at a block's line.
+  - Links open files, headings and URLs.
+  - Keys typed in the view never reach the source.
+- On Linux, prose uses an installed sans font with real bold and italic
+  faces.
+
+**Tests.**
+- Eight unit tests.
+- The keymap test now also covers this command's shortcut, and caught that
+  a scoped binding showed no key in the palette.
+- A new smoke step: typing in the view doesn't edit the file, and
+  double-click lands on source line 30. It fails on main and passes now.
+- Smoke 21/21.
+
+**Results.** [`perf-ab.md`](proof/markdown-view/perf-ab.md), against main: 0 improved, 0 regressed, 42 unchanged. The view only does work while it is open. New benchmarks on naga's 55 KB CHANGELOG.md (747 blocks): parsing takes 0.54 ms; opening the view, which parses and colours every code block, takes 0.52 ms. Rendering one Mermaid diagram takes 0.1–1 ms, plus about 35 ms the first time, while the renderer loads fonts. Diagrams are cached, so later renders reuse them.
+
 ## UI round 5: the file tree's right-click menu
 
 Proof: [`proof/ui-5/`](proof/ui-5/).
