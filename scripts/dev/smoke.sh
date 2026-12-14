@@ -113,6 +113,41 @@ key Return; settle 0.5; key Escape; settle 0.5; key ctrl+s; settle
 check "find and replace" 05c-replace.png "one line changed, OrderedDict → ODICT" \
   bash -c "d=\$(diff '$OUT/before-replace.py' '$FX/requests/sessions.py'); [ \$(grep -c '^>' <<<\"\$d\") = 1 ] && grep '^>' <<<\"\$d\" | grep -q ODICT && grep '^<' <<<\"\$d\" | grep -q OrderedDict"
 
+# 4d. Focus comes back to the editor when a picker is dismissed with Escape, and
+# a find opened right after takes the keys (they used to go into the file).
+key ctrl+shift+p; settle; key Escape; settle
+key ctrl+f; settle; typ "def send"; settle; shot "$OUT/05d-find-after-picker.png"
+key Escape; settle; key Left; typ "#PICKFIND"; key ctrl+s; settle
+check "picker dismissed → find" 05d-find-after-picker.png "marker landed on 'def send'" \
+  bash -c "grep -q '#PICKFINDdef send' '$FX/requests/sessions.py'"
+
+# 4e. Closing a tab hands the keyboard to the tab shown in its place.
+key ctrl+p; settle; typ "api.py"; settle; key Return; settle 1.5
+key ctrl+w; settle; typ "#AFTERCLOSE"; key ctrl+s; settle; shot "$OUT/05e-after-close.png"
+check "close tab → keys reach the next tab" 05e-after-close.png "marker typed into sessions.py" \
+  bash -c "grep -q '#AFTERCLOSE' '$FX/requests/sessions.py'"
+
+# 4f. More tabs than fit: the newest (active) tab is scrolled into view. Checked
+# by its highlight colour (list_sel, #333331) showing up in the tab bar.
+for f in models.py utils.py adapters.py auth.py cookies.py exceptions.py hooks.py structures.py status_codes.py compat.py certs.py help.py; do
+  key ctrl+p; settle 0.4; typ "$f"; settle 0.5; key Return; settle 0.5
+done
+settle; shot "$OUT/05f-many-tabs.png"
+ACTIVE_PX=$(convert "$OUT/05f-many-tabs.png" -crop 1300x20+82+48 +repage -fill white -opaque '#333331' -fill black +opaque white -format '%[fx:round(mean*w*h)]' info:)
+check "many tabs → active tab in view" 05f-many-tabs.png "$ACTIVE_PX px of the active tab's highlight in the tab bar" \
+  test "$ACTIVE_PX" -gt 500
+
+# 4g. The editor's right-click menu, driven by the keyboard: right-click line 9
+# ("import os"), Up twice to "Toggle Comment", Enter. The keys must reach the
+# menu, not the editor (which would move the caret and insert a line).
+key ctrl+p; settle; typ "sessions.py"; settle; key Return; settle 1
+key ctrl+Home; settle
+xdotool mousemove 382 246 click 3; settle; key Up; key Up; settle 0.5; shot "$OUT/05g-editor-menu.png"
+key Return; settle; key ctrl+s; settle
+check "editor menu → toggle comment" 05g-editor-menu.png "line 9 == '# import os'" \
+  bash -c "[ \"\$(sed -n 9p '$FX/requests/sessions.py')\" = '# import os' ]"
+key ctrl+z; key ctrl+s; settle
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle
@@ -130,12 +165,35 @@ typ "#FIF"; key ctrl+s; settle
 check "find in files" 07-find-in-files.png "1 hit; clicking it lands on 'def merge_setting'" \
   bash -c "grep -q '#FIF.*merge_setting\|merge_setting.*#FIF' '$FX/requests/sessions.py'"
 
+# 6b. Results come in path order (ripgrep's own order changes from run to run):
+# for resolve_redirects, requests/models.py comes before requests/sessions.py,
+# so the third row is its match on line 772.
+key ctrl+shift+f; settle; key ctrl+a; typ "resolve_redirects"; settle 2
+shot "$OUT/07b-results-order.png"
+xdotool mousemove 400 220 click 1; settle 1.5
+typ "#ORDER"; key ctrl+s; settle
+check "find in files: results in path order" 07b-results-order.png "first file is models.py; its match row opens line 772" \
+  bash -c "sed -n 772p '$FX/requests/models.py' | grep -q '#ORDER'"
+# Undo it: models.py must not show up in the changes panel (step 8 clicks by position).
+key ctrl+z; key ctrl+s; settle
+
 # 7. Terminal (Ctrl+`)
 key ctrl+grave; settle 2.5
 typ "echo smoke-ok > terminal-ok.txt"; key Return; settle 1.5
 shot "$OUT/08-terminal.png"
 check "terminal runs a command" 08-terminal.png "terminal-ok.txt written in workspace" \
   bash -c "grep -q smoke-ok '$FX/terminal-ok.txt' 2>/dev/null"
+
+# 7b. The file tree's right-click menu on a folder: "Open in Terminal" starts
+# a shell in that folder. Down twice past Collapse/Expand, Enter. The shell
+# writes its cwd outside the workspace (the changes panel in step 8 must not
+# get a new row).
+key ctrl+shift+e; settle
+xdotool mousemove 1240 79 click 3; settle; key Down; key Down; settle 0.5; shot "$OUT/08b-tree-menu.png"
+key Return; settle 2.5
+typ "pwd > '$(cd "$OUT" && pwd)/tree-cwd.txt'"; key Return; settle 1.5
+check "tree folder menu → terminal there" 08b-tree-menu.png "shell cwd is requests/" \
+  bash -c "grep -q '/workspace/requests\$' '$OUT/tree-cwd.txt' 2>/dev/null"
 
 # 8. Changes / review (Ctrl+Shift+G)
 # Clicking a changed file opens its diff, with the keyboard on it: 'v' marks

@@ -56,6 +56,20 @@ pub enum EditorEvent {
     GotoDefinition(String),
     FindRefs(String),
     Changed,
+    /// Right-click at this window position: the app shows the editor's menu.
+    ContextMenu(Point<Pixels>),
+}
+
+/// Commands of the editor's right-click menu.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EdMenu {
+    Cut,
+    Copy,
+    Paste,
+    GotoDef,
+    FindRefs,
+    ToggleComment,
+    SelectAll,
 }
 
 impl gpui::EventEmitter<EditorEvent> for EditorView {}
@@ -414,6 +428,59 @@ impl EditorView {
     }
 
     // ── mouse ────────────────────────────────────────────────────────────────────
+
+    /// Right-click: the caret moves to the click unless it is inside the
+    /// selection (so the menu acts on what was clicked), then the app opens
+    /// the editor's menu there.
+    fn on_right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        let p = ev.position;
+        if self.rects.scrollbar.is_some_and(|r| r.contains(&p)) || self.rects.minimap.is_some_and(|r| r.contains(&p)) {
+            return;
+        }
+        let c = self.pos_to_char(p);
+        if !self.doc.selection().is_some_and(|(a, b)| a <= c && c <= b) {
+            self.doc.set_cursor(c, false);
+            self.doc.want_x = None;
+            self.changed(cx);
+        }
+        cx.emit(EditorEvent::ContextMenu(p));
+    }
+
+    /// Run a command picked from the editor's menu.
+    pub fn menu_command(&mut self, cmd: EdMenu, cx: &mut Context<Self>) {
+        match cmd {
+            EdMenu::Cut => self.copy_selection(cx, true),
+            EdMenu::Copy => self.copy_selection(cx, false),
+            EdMenu::Paste => {
+                if !self.doc.read_only
+                    && let Some(item) = cx.read_from_clipboard().and_then(|i| i.text())
+                {
+                    self.doc.insert(&item.replace("\r\n", "\n"));
+                    self.doc.seal();
+                    self.changed(cx);
+                }
+            }
+            EdMenu::GotoDef | EdMenu::FindRefs => {
+                if let Some(w) = self.doc.word_string_at(self.doc.cursor) {
+                    cx.emit(if cmd == EdMenu::GotoDef { EditorEvent::GotoDefinition(w) } else { EditorEvent::FindRefs(w) });
+                }
+            }
+            EdMenu::ToggleComment => {
+                if !self.doc.read_only {
+                    let p = line_comment(&self.doc.path.clone());
+                    self.doc.toggle_comment(p);
+                    self.changed(cx);
+                }
+            }
+            EdMenu::SelectAll => {
+                let n = self.doc.rope.len_chars();
+                self.doc.select(0, n);
+                self.doc.reveal = None;
+                self.changed(cx);
+            }
+        }
+    }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
@@ -1642,6 +1709,11 @@ pub fn editor_element(entity: Entity<EditorView>, ctx: EditorCtx, window: &mut W
         let e = entity.clone();
         d = d.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             let _ = e.update(cx, |v, cx| v.on_mouse_down(ev, window, cx));
+        });
+        let e = entity.clone();
+        d = d.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            let _ = e.update(cx, |v, cx| v.on_right_mouse_down(ev, window, cx));
         });
         let e = entity.clone();
         d = d.on_mouse_move(move |ev, window, cx| {

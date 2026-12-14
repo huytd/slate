@@ -4,6 +4,134 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## UI round 5: the file tree's right-click menu
+
+Proof: [`proof/ui-5/`](proof/ui-5/).
+
+**Audit.**
+- Right-clicking in the file tree did nothing: no open to the side, no
+  terminal in a folder, no copy path.
+- List menus padded shortcuts into labels.
+- Tree-row and gear tooltips covered open menus.
+
+**Change.**
+- Tree menu for files: Open, Open to the Side, Open Folder in Terminal,
+  Copy Path, Copy Relative Path.
+- Tree menu for folders: Expand/Collapse, Open in Terminal, Copy Path, Copy
+  Relative Path.
+- Open to the Side always splits, even when the file isn't open yet.
+- `new_terminal_in(dir)`.
+- List menus get the shortcut column, and menus are 20 px wider.
+- No tree or gear tooltips while a menu is open.
+
+**Tests.** One unit test (menu items and actions). A new smoke step opens a
+terminal from a folder's menu and checks the shell's cwd: it fails on round 4
+and passes now. Smoke 20/20.
+
+**Results.** 0 improved, 0 regressed, 39 unchanged. This round only adds menu code that runs on a right-click; the largest swings (typing latency in the huge file +10.9 %, opening it −12.7 %) go both ways and are within run-to-run noise.
+
+## UI round 4: context menus
+
+Proof: [`proof/ui-4/`](proof/ui-4/).
+
+**Audit.**
+- No right-click menu in the editor.
+- Menus opened at the pointer even at the window's edges, so they ran off
+  it.
+- Menus ignored the keyboard, and Up/Enter edited the file underneath.
+- Shortcuts were padded into labels.
+- A tab's tooltip covered its own menu.
+
+**Change.**
+- Editor menu: Cut/Copy/Paste, Go to Definition, Find References, Toggle
+  Comment, Select All, with the editor's shortcuts.
+- `menu_origin` flips the menu left of or above the pointer when it doesn't
+  fit.
+- A keystroke interceptor gives an open menu Escape/Up/Down/Enter before key
+  bindings. A key-down listener is too late in GPUI: bindings dispatch
+  first.
+- Shortcuts are in a right-aligned column.
+- No tab tooltips while a menu is open.
+
+**Tests.** Four unit tests (placement, arrow keys, shortcut column, editor
+keys). A new smoke step toggles a comment through the menu with the
+keyboard: it fails on round 3 and passes now. Smoke 19/19.
+
+**Results.** 0 improved, 0 regressed, 39 unchanged. The keystroke interceptor sees every key but returns at once when no menu is open; typing latency in a small file is 32.5 → 34.3 ms, within its run-to-run noise (it went the other way in round 2).
+
+## UI round 3: find-in-files results read like code
+
+Proof: [`proof/ui-3/`](proof/ui-3/).
+
+**Problem (backlog U-b).** Result lines lost their indentation and colours,
+so a match's surrounding structure was unreadable. Files also came in a
+different order each run (ripgrep searches in parallel).
+
+**Change.**
+- Each result block keeps its indentation, minus the indent all its lines
+  share (`block_dedent`).
+- Each block is highlighted with its file's syntax, once, when it scrolls
+  into view, and cached per result set. `hit_runs` merges the syntax runs
+  with the match spans.
+- Results are sorted by path in `expand_context`.
+
+**Tests.** Unit tests for the dedent, run merging and path order. A new
+smoke step clicks the third row of a two-file search and expects
+`models.py:772`. Smoke 18/18.
+
+**Results.** 0 improved, 0 regressed, 39 unchanged. Project search (`search.project_common_word`, which now also sorts its results) went 79.3 → 81.8 ms, within noise. Drawing results is not in the benchmarks; blocks are highlighted only as they scroll into view, once.
+
+## UI round 2: the tab strip follows the active tab
+
+Proof: [`proof/ui-2/`](proof/ui-2/).
+
+**Problem (backlog U-a).** With more tabs than fit, the tab strip never
+scrolled by itself. The tab of a file just opened, or picked with Ctrl+1…9,
+could be past the right edge, with nothing showing there were more tabs.
+
+**Change.**
+- A `ScrollHandle` per group's strip. The active tab is scrolled into view
+  when it changes or tabs are opened or closed (`tab_strip_should_scroll`);
+  otherwise the user's own scrolling is left alone.
+- A fade marks each edge with tabs hidden past it (`tab_overflow`, from the
+  last frame's layout; one extra frame after an automatic scroll).
+
+**Tests.** Unit tests for both helpers. A new smoke step opens 12 more files
+and counts the active tab's highlight in the tab bar: 0 px on main (fails),
+~1500 px now. Smoke 17/17.
+
+**Results.** 0 improved, 0 regressed, 39 unchanged (each change within its run-to-run noise; idle checks still 0 renders and 0 frames).
+
+## UI round 1: the keyboard goes where you're looking
+
+Proof: [`proof/ui-1/`](proof/ui-1/).
+
+**Audit.** A screenshot tour of every panel and picker (the start of five
+UI/UX rounds) turned up three focus bugs with one cause:
+- Dismissing a picker with Escape, then pressing Ctrl+F, typed the query
+  into the file.
+- Keys typed right after Ctrl+W were lost.
+- Hiding the terminal (Ctrl+J) switched the editor area from Search
+  Results to a file tab behind it.
+
+**Cause.** When the focused element went away, `render` queued a focus
+request. Nothing asked for another render, so the request waited for the
+next one, often the next key. It dropped keys until then, and stole focus
+from a find bar that key had opened.
+
+**Change.**
+- `focus_now` focuses in the same frame. The retry request it leaves keeps
+  the focus from before, so focusing something else in between cancels it.
+- `Node::focus_target` picks the tab that gets focus: the one that had it if
+  it is showing, else what its group shows (never a hidden tab), else the
+  first group's. Hiding the panel uses it too.
+
+**Tests.** Unit `focus_returns_to_what_is_showing`. Two new smoke steps
+("picker dismissed → find", "close tab → keys reach the next tab") fail on
+main and pass now. Smoke 16/16.
+
+**Results.** 0 improved, 0 regressed, 39 unchanged (each change within its run-to-run noise; the change only runs when focus is lost, and the idle checks still show 0 renders and 0 frames).
+
 ## Requested: diff view by default; minimaps show changes
 
 Proof: [`proof/diff-view/`](proof/diff-view/).

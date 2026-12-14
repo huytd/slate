@@ -227,6 +227,12 @@ pub fn shortcut(cmd: &str) -> &'static str {
     LABELS.get_or_init(|| shortcut_labels(MAC)).get(cmd).map(String::as_str).unwrap_or("")
 }
 
+/// This platform's shortcut for an editor action, as the editor binds it in
+/// `defs` ("" if unbound).
+fn editor_shortcut(defs: &[KeyDef], action: &dyn gpui::Action) -> String {
+    defs.iter().find(|d| d.ctx == Some("SlateEditor && !FindBar") && d.action.partial_eq(action)).map(|d| format_keys(&d.keys, MAC)).unwrap_or_default()
+}
+
 /// Palette commands with their shortcut labels.
 pub fn commands_with_keys() -> &'static [(&'static str, &'static str)] {
     static LIST: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
@@ -430,6 +436,40 @@ impl Node {
             _ => None,
         }
     }
+    /// The tab keyboard focus should go back to when what had it went away
+    /// (a picker or a tab closed, the panel hidden): `want` if it is showing,
+    /// else whatever its group shows in its place (never switch tabs to
+    /// reach a hidden one), else what the group `leaf_hint` shows, else the
+    /// first group's tab.
+    fn focus_target(&self, want: Option<&Tab>, leaf_hint: Option<u64>) -> Option<Tab> {
+        let shown = |id: u64| self.find_leaf(id).and_then(|l| l.active_tab());
+        want.and_then(|t| self.leaf_of_tab(t))
+            .or(leaf_hint.filter(|id| shown(*id).is_some()))
+            .and_then(shown)
+            .or_else(|| shown(self.first_leaf()))
+    }
+}
+
+/// Scroll state of one group's tab strip.
+struct TabStrip {
+    scroll: gpui::ScrollHandle,
+    /// The active tab and tab count it was last scrolled for.
+    shown: Option<(usize, usize)>,
+}
+
+/// Whether the tab strip should bring the active tab into view: when it
+/// changed, or tabs were opened or closed, since the strip was last shown.
+fn tab_strip_should_scroll(shown: Option<(usize, usize)>, active: usize, n: usize) -> bool {
+    shown != Some((active, n))
+}
+
+/// Whether tabs are hidden past the (left, right) edge of the strip, from
+/// last frame's layout: `view` is the strip, `first`/`last` the first and
+/// last tab before scrolling, `offset` the scroll offset (negative).
+fn tab_overflow(view: Bounds<Pixels>, first: Option<Bounds<Pixels>>, last: Option<Bounds<Pixels>>, offset: Point<Pixels>) -> (bool, bool) {
+    let (Some(first), Some(last)) = (first, last) else { return (false, false) };
+    let slack = px(0.5);
+    (first.left() + offset.x < view.left() - slack, last.right() + offset.x > view.right() + slack)
 }
 
 /// A fresh window's layout: just the welcome/editor pane. The terminal panel
@@ -520,6 +560,83 @@ pub struct MenuState {
     pos: Point<Pixels>,
     items: Vec<(String, MenuAction)>,
     height: Option<f32>,
+    /// Item picked with the arrow keys (Enter runs it).
+    sel: Option<usize>,
+}
+
+const MENU_W: f32 = 250.0;
+const MENU_ITEM_H: f32 = 26.0;
+const MENU_SEP_H: f32 = 9.0;
+const MENU_PAD: f32 = 4.0;
+/// Separator label in a menu's item list.
+const MENU_SEP: &str = "—";
+
+/// A menu's size: fixed width; its items' height, or `list_h` for a
+/// scrolling list.
+fn menu_size(labels: &[&str], list_h: Option<f32>) -> gpui::Size<Pixels> {
+    let h = list_h.unwrap_or_else(|| labels.iter().map(|l| if *l == MENU_SEP { MENU_SEP_H } else { MENU_ITEM_H }).sum());
+    size(px(MENU_W), px(h + 2.0 * MENU_PAD + 2.0))
+}
+
+/// Where a menu opened at `pos` goes so all of it is on screen: it opens to
+/// the left of / above the pointer when there is no room to the right /
+/// below, and is pushed back inside the window as a last resort.
+fn menu_origin(pos: Point<Pixels>, menu: gpui::Size<Pixels>, view: gpui::Size<Pixels>) -> Point<Pixels> {
+    let m = px(4.);
+    let place = |p: Pixels, len: Pixels, room: Pixels| {
+        let p = if p + len > room - m { p - len } else { p };
+        p.min(room - m - len).max(m)
+    };
+    gpui::point(place(pos.x, menu.width, view.width), place(pos.y, menu.height, view.height))
+}
+
+/// The next item from `sel` going `down` (or up), skipping separators and
+/// wrapping around; the first (or last) item when nothing is picked yet.
+fn menu_step(labels: &[&str], sel: Option<usize>, down: bool) -> Option<usize> {
+    let n = labels.len();
+    let mut i = sel;
+    for _ in 0..n {
+        let next = match (i, down) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        };
+        if labels[next] != MENU_SEP {
+            return Some(next);
+        }
+        i = Some(next);
+    }
+    None
+}
+
+/// A file tree row's menu: open a file (here or in a new group to the
+/// right), a terminal in the folder, the path.
+fn tree_menu_items(abs: &Path, rel: &str, is_dir: bool, expanded: bool) -> Vec<(String, MenuAction)> {
+    let sep = || (MENU_SEP.to_string(), MenuAction::HidePanel);
+    let mut v = vec![];
+    if is_dir {
+        v.push((if expanded { "Collapse" } else { "Expand" }.to_string(), MenuAction::ToggleFolder(rel.to_string())));
+        v.push(("Open in Terminal".into(), MenuAction::TerminalAt(abs.to_path_buf())));
+    } else {
+        v.push(("Open".into(), MenuAction::OpenFile(abs.to_path_buf())));
+        v.push(("Open to the Side".into(), MenuAction::OpenToSide(abs.to_path_buf())));
+        v.push(sep());
+        let dir = abs.parent().unwrap_or(abs).to_path_buf();
+        v.push(("Open Folder in Terminal".into(), MenuAction::TerminalAt(dir)));
+    }
+    v.push(sep());
+    v.push(("Copy Path".into(), MenuAction::CopyPath(abs.to_path_buf())));
+    v.push(("Copy Relative Path".into(), MenuAction::CopyRel(abs.to_path_buf())));
+    v
+}
+
+/// A menu label and its shortcut, written as "Label   Shortcut".
+fn split_shortcut(label: &str) -> (&str, Option<&str>) {
+    match label.split_once("   ") {
+        Some((l, k)) if !k.trim().is_empty() => (l, Some(k.trim())),
+        _ => (label, None),
+    }
 }
 
 #[derive(Clone)]
@@ -549,6 +666,11 @@ enum MenuAction {
     ToggleViewed(usize),
     RevertFile(usize),
     RevertHunk(usize, usize),
+    Editor(PathBuf, crate::editor::EdMenu),
+    OpenFile(PathBuf),
+    OpenToSide(PathBuf),
+    TerminalAt(PathBuf),
+    ToggleFolder(String),
 }
 
 struct DragSplit {
@@ -592,6 +714,8 @@ pub struct AppView {
     /// was focused when `render` first saw the request (None until then,
     /// Some(None) if nothing), and the frames left to try.
     focus_review: Option<(Option<Option<gpui::FocusHandle>>, u8)>,
+    /// Each group's tab strip scroll, keyed by leaf id.
+    tab_strips: HashMap<u64, TabStrip>,
     /// Last editor/terminal that actually held GPUI focus; restored when
     /// focus falls back to root/nothing (startup, pane close).
     last_focused: Option<LastFocus>,
@@ -726,6 +850,7 @@ impl AppView {
             focus_term: None,
             focus_editor_baseline: None,
             focus_review: None,
+            tab_strips: HashMap::new(),
             focus_term_baseline: None,
             last_focused: None,
             back: vec![],
@@ -1056,6 +1181,54 @@ impl AppView {
         }
     }
 
+    /// Ask for keyboard focus on `tab` from an action handler, where the
+    /// window can't be focused directly; `render` applies the request.
+    fn request_focus(&mut self, tab: &Tab, cx: &mut Context<Self>) {
+        match tab {
+            Tab::Editor(p) => self.focus_editor = Some(p.clone()),
+            Tab::Terminal(n) => self.focus_term = Some(*n),
+            Tab::Review => self.focus_review(cx),
+            Tab::SearchResults => self.search.focus_pending = true,
+            Tab::Welcome => {}
+        }
+    }
+
+    /// Focus `tab` from `render`, in this frame. A request is left behind for
+    /// editors and terminals in case their element isn't in the tree yet; its
+    /// baseline is the focus from before, so the user focusing something else
+    /// first cancels it. (A request alone would wait for the next render,
+    /// which may only come with the next key, and then steal focus from
+    /// whatever that key opened, such as the find bar.)
+    fn focus_now(&mut self, tab: Option<Tab>, window: &mut Window, cx: &mut Context<Self>) {
+        let before = window.focused(cx);
+        match tab {
+            Some(Tab::Editor(p)) if self.docs.contains_key(&p) => {
+                let fh = self.docs[&p].read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+                self.focus_editor = Some(p);
+                self.focus_editor_baseline = Some(before);
+            }
+            Some(Tab::Terminal(n)) if self.terms.contains_key(&n) => {
+                let fh = self.terms[&n].read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+                self.focus_term = Some(n);
+                self.focus_term_baseline = Some(before);
+            }
+            Some(Tab::Review) => {
+                let fh = self.review_focus.clone();
+                window.focus(&fh, cx);
+            }
+            Some(Tab::SearchResults) => {
+                let fh = self.search.input.read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+            }
+            _ => {
+                let fh = self.root_focus.clone();
+                window.focus(&fh, cx);
+            }
+        }
+    }
+
     fn editor_leaf(&self) -> Option<u64> {
         if let Some(p) = &self.active_doc
             && let Some(id) = self.layout.leaf_of_tab(&Tab::Editor(p.clone()))
@@ -1174,6 +1347,10 @@ impl AppView {
             EditorEvent::Changed => {
                 let _ = p;
                 cx.notify();
+            }
+            EditorEvent::ContextMenu(pos) => {
+                let items = a.editor_menu_items(&p, cx);
+                a.open_menu(*pos, items, None, cx);
             }
         });
         self._subs.push(sub);
@@ -1322,12 +1499,18 @@ impl AppView {
     }
 
     fn new_terminal(&mut self, cx: &mut Context<Self>) {
+        self.new_terminal_in(None, cx);
+    }
+
+    /// A new terminal tab, started in `dir` if given (else as `new_terminal`).
+    fn new_terminal_in(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if !self.hidden_panel.is_empty() {
             self.toggle_panel(cx);
         }
         let n = self.next_term_id();
         // Inherit the focused terminal's cwd (OSC 7) when opening a sibling.
-        let cwd = self
+        let cwd = dir.filter(|p| p.is_dir()).unwrap_or_else(|| self
+
             .focused_leaf
             .and_then(|l| self.layout.find_leaf(l))
             .and_then(|l| l.active_tab())
@@ -1339,7 +1522,7 @@ impl AppView {
                 }
             })
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.root.clone());
+            .unwrap_or_else(|| self.root.clone()));
         self.ensure_term_cwd(n, &cwd, cx);
         let tab = Tab::Terminal(n);
         match self.terminal_leaf() {
@@ -1437,9 +1620,12 @@ impl AppView {
                 self.layout.remove_tab(t);
             }
             self.hidden_panel = tabs;
-            if let Some(p) = self.active_doc.clone() {
-                self.focus_tab(&Tab::Editor(p.clone()));
-                self.focus_editor = Some(p);
+            // Back to what the editor area shows: the active file, or the tab
+            // in front of it (Search Results, the review), without switching.
+            let want = self.active_doc.clone().map(Tab::Editor);
+            if let Some(t) = self.layout.focus_target(want.as_ref(), None) {
+                self.focus_tab(&t);
+                self.request_focus(&t, cx);
             }
         } else if self.hidden_panel.is_empty() {
             self.new_terminal(cx);
@@ -1988,8 +2174,60 @@ impl AppView {
     // ── menus ─────────────────────────────────────────────────────────────────────
 
     fn open_menu(&mut self, pos: Point<Pixels>, items: Vec<(String, MenuAction)>, height: Option<f32>, cx: &mut Context<Self>) {
-        self.menu = Some(MenuState { pos, items, height });
+        self.menu = Some(MenuState { pos, items, height, sel: None });
         cx.notify();
+    }
+
+    /// A key pressed while a menu is open. Returns true if the menu used it.
+    fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.menu.as_mut() else { return false };
+        match key {
+            "escape" => self.menu = None,
+            "up" | "down" => {
+                let labels: Vec<&str> = menu.items.iter().map(|(l, _)| l.as_str()).collect();
+                menu.sel = menu_step(&labels, menu.sel, key == "down");
+            }
+            "enter" => match menu.sel.and_then(|i| menu.items.get(i)).map(|(_, a)| a.clone()) {
+                Some(act) => self.apply_menu(act, cx),
+                None => return true,
+            },
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Right-click on a file tree row (`rel` to the workspace root).
+    pub fn open_tree_menu(&mut self, rel: String, is_dir: bool, expanded: bool, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let abs = self.root.join(&rel);
+        let items = tree_menu_items(&abs, &rel, is_dir, expanded);
+        self.open_menu(pos, items, None, cx);
+    }
+
+    /// The editor's right-click menu for the file at `path`.
+    fn editor_menu_items(&self, path: &Path, cx: &GpuiApp) -> Vec<(String, MenuAction)> {
+        use crate::editor::{EdCopy, EdCut, EdFindRefs, EdGotoDef, EdMenu, EdPaste, EdSelectAll, EdToggleComment};
+        let read_only = self.docs.get(path).is_some_and(|e| e.read(cx).doc.read_only);
+        let defs = keymap(MAC).1;
+        let item = |label: &str, action: &dyn gpui::Action, cmd: EdMenu| (format!("{label}   {}", editor_shortcut(&defs, action)), MenuAction::Editor(path.to_path_buf(), cmd));
+        let sep = || (MENU_SEP.to_string(), MenuAction::HidePanel);
+        let mut v = vec![];
+        if !read_only {
+            v.push(item("Cut", &EdCut, EdMenu::Cut));
+        }
+        v.push(item("Copy", &EdCopy, EdMenu::Copy));
+        if !read_only {
+            v.push(item("Paste", &EdPaste, EdMenu::Paste));
+        }
+        v.push(sep());
+        v.push(item("Go to Definition", &EdGotoDef, EdMenu::GotoDef));
+        v.push(item("Find References", &EdFindRefs, EdMenu::FindRefs));
+        v.push(sep());
+        if !read_only {
+            v.push(item("Toggle Comment", &EdToggleComment, EdMenu::ToggleComment));
+        }
+        v.push(item("Select All", &EdSelectAll, EdMenu::SelectAll));
+        v
     }
 
     fn group_menu_items(&self, leaf_id: u64) -> Vec<(String, MenuAction)> {
@@ -2112,6 +2350,40 @@ impl AppView {
         self.menu = None;
         match action {
             MenuAction::HidePanel => {}
+            MenuAction::OpenFile(p) => self.open(&p, None, 0, true, cx),
+            MenuAction::OpenToSide(p) => {
+                // In a new group to the right of the editor area's current
+                // one. A file already open there moves over, unless it is
+                // that group's only tab (it can't leave the group empty).
+                let tab = Tab::Editor(p.clone());
+                let here = self.editor_leaf().unwrap_or_else(|| self.layout.first_leaf());
+                let shows_only_welcome = self.layout.find_leaf(here).is_some_and(|l| matches!(&l.kind, NodeKind::Leaf { tabs, .. } if tabs.iter().all(|t| *t == Tab::Welcome)));
+                match self.layout.leaf_of_tab(&tab) {
+                    _ if shows_only_welcome => self.open(&p, None, 0, true, cx),
+                    None => {
+                        self.ensure_editor(&p, cx);
+                        self.split_leaf_off(tab, here, Dir::Row, cx);
+                    }
+                    Some(leaf) if self.layout.find_leaf(leaf).is_some_and(|l| matches!(&l.kind, NodeKind::Leaf { tabs, .. } if tabs.len() > 1)) => {
+                        self.layout.remove_tab(&tab);
+                        let here = self.layout.leaf_of_tab(&tab).or(self.editor_leaf()).unwrap_or_else(|| self.layout.first_leaf());
+                        self.split_leaf_off(tab, here, Dir::Row, cx);
+                    }
+                    Some(_) => {
+                        self.focus_tab(&tab);
+                    }
+                }
+                self.active_doc = Some(p.clone());
+                self.focus_editor = Some(p);
+            }
+            MenuAction::TerminalAt(dir) => self.new_terminal_in(Some(dir), cx),
+            MenuAction::ToggleFolder(rel) => self.tree.toggle(rel),
+            MenuAction::Editor(p, cmd) => {
+                if let Some(e) = self.docs.get(&p).cloned() {
+                    e.update(cx, |v, cx| v.menu_command(cmd, cx));
+                    self.focus_editor = Some(p);
+                }
+            }
             MenuAction::SplitRight(leaf) => self.split_active_tab(leaf, Dir::Row, cx),
             MenuAction::SplitDown(leaf) => self.split_active_tab(leaf, Dir::Col, cx),
             MenuAction::CloseOthers(leaf) => {
@@ -2598,7 +2870,19 @@ impl AppView {
             tabbar = tabbar.child(div().absolute().left(px(btn_left)).top(px((TAB_BAR_H - 22.0) / 2.0)).flex().gap(px(2.)).child(back_btn).child(fwd_btn));
         }
 
-        let mut pills = div().id("tab-pills-scroll").flex_1().min_w_0().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll();
+        // The strip scrolls (wheel or trackpad) when tabs don't fit. It follows
+        // the active tab, and fades at an edge with tabs hidden past it.
+        let strip = self.tab_strips.entry(leaf_id).or_insert_with(|| TabStrip { scroll: gpui::ScrollHandle::new(), shown: None });
+        if tab_strip_should_scroll(strip.shown, active, tabs.len()) {
+            strip.scroll.scroll_to_item(active);
+            strip.shown = Some((active, tabs.len()));
+            // The scroll happens during layout; draw once more so the edge
+            // fades match where it ends up.
+            window.request_animation_frame();
+        }
+        let scroll = strip.scroll.clone();
+        let (hidden_left, hidden_right) = tab_overflow(scroll.bounds(), scroll.bounds_for_item(0), scroll.bounds_for_item(tabs.len().saturating_sub(1)), scroll.offset());
+        let mut pills = div().id(("tab-pills-scroll", leaf_id)).w_full().flex().items_center().gap(px(2.)).pl(px(2.)).overflow_x_scroll().track_scroll(&scroll);
         for (i, tab) in tabs.iter().enumerate() {
             let is_active = i == active;
             let (icon, label, col, italic, suffix, dirty) = self.tab_label(tab, is_active, dupes, cx);
@@ -2718,8 +3002,10 @@ impl AppView {
                     })
                 });
             }
-            // tooltip: editor path
-            if let Tab::Editor(p) = tab {
+            // tooltip: editor path (none while a menu is open: it would cover
+            // the tab's own menu)
+            if self.menu.is_some() {
+            } else if let Tab::Editor(p) = tab {
                 let tip = self.rel(p);
                 let th2 = th.clone();
                 pill = pill.tooltip(move |_, cx| tooltip_any(tip.clone(), th2.clone(), cx));
@@ -2741,7 +3027,28 @@ impl AppView {
             }
             pills = pills.child(pill);
         }
-        tabbar = tabbar.child(pills);
+        let fade = |left: bool| {
+            let (from, to) = (th.window, gpui::transparent_black());
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(28.))
+                .when(left, |d| d.left_0())
+                .when(!left, |d| d.right_0())
+                .bg(gpui::linear_gradient(if left { 90. } else { 270. }, gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, 1.)))
+        };
+        let strip_el = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(pills)
+            .when(hidden_left, |d| d.child(fade(true)))
+            .when(hidden_right, |d| d.child(fade(false)));
+        tabbar = tabbar.child(strip_el);
 
         // right side of the tab bar
         if is_top_right && !self.nav_visible {
@@ -2938,7 +3245,7 @@ impl AppView {
                     .into_any_element(),
             },
             Tab::Review => self.review_pane(window, cx),
-            Tab::SearchResults => self.search.element(&th, &cx.entity(), cx),
+            Tab::SearchResults => self.search.element(&th, &self.syntax.clone(), &cx.entity(), cx),
             Tab::Welcome => self.welcome_element(window, cx),
         }
     }
@@ -3558,7 +3865,7 @@ impl AppView {
                             a.open_menu(ev.position, items, Some(360.0), cx);
                         });
                     })
-                    .tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx)),
+                    .when(self.menu.is_none(), |d| d.tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx))),
             );
         }
         rail.into_any_element()
@@ -3682,7 +3989,7 @@ impl AppView {
                 } else {
                     let status = self.review.statuses();
                     let active = self.active_doc.clone();
-                    col = col.child(self.tree.element(&th, active.as_deref(), &status, &entity));
+                    col = col.child(self.tree.element(&th, active.as_deref(), &status, self.menu.is_some(), &entity));
                 }
                 let _ = window;
                 col.into_any_element()
@@ -4293,19 +4600,21 @@ impl AppView {
         false
     }
 
-    fn menu_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn menu_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = &self.menu else { return div().into_any_element() };
         let th = self.theme.clone();
         let entity = cx.entity();
-        let pos = menu.pos;
         let items = menu.items.clone();
         let height = menu.height;
+        let sel = menu.sel;
+        let labels: Vec<&str> = items.iter().map(|(l, _)| l.as_str()).collect();
+        let pos = menu_origin(menu.pos, menu_size(&labels, height), window.viewport_size());
         let e_close = entity.clone();
         let mut container = div()
             .absolute()
             .left(pos.x)
             .top(pos.y)
-            .w(px(230.))
+            .w(px(MENU_W))
             .flex()
             .flex_col()
             .rounded(px(6.))
@@ -4321,20 +4630,26 @@ impl AppView {
                 });
             });
         let item_el = |label: &str, act: MenuAction, entity: Entity<AppView>, th: &Theme, off: usize| -> AnyElement {
-            if label == "—" {
+            if label == MENU_SEP {
                 return div().mx(px(6.)).my(px(4.)).h(px(1.)).bg(th.border).flex_none().into_any_element();
             }
             let e = entity.clone();
+            let (text, keys) = split_shortcut(label);
             div()
                 .id(("menu-item", off))
+                .h(px(MENU_ITEM_H))
+                .flex_none()
+                .flex()
+                .items_center()
                 .px(px(8.))
-                .py(px(4.))
                 .rounded(px(4.))
                 .text_size(px(13.))
                 .text_color(th.text_ui)
                 .cursor_pointer()
+                .when(sel == Some(off), |d| d.bg(th.list_sel))
                 .hover(|this| this.bg(th.hover))
-                .child(label.to_string())
+                .child(div().flex_1().min_w_0().truncate().child(text.to_string()))
+                .when_some(keys, |d, k| d.child(div().flex_none().ml(px(12.)).text_size(px(12.)).text_color(th.faint).child(k.to_string())))
                 .on_click(move |_, _, cx| {
                     let _ = e.update(cx, |a, cx| a.apply_menu(act.clone(), cx));
                 })
@@ -4348,7 +4663,7 @@ impl AppView {
                 let mut out = vec![];
                 for i in range {
                     let (label, act) = &items2[i];
-                    if label == "—" {
+                    if label == MENU_SEP {
                         out.push(div().id(format!("menu-sep-{i}")).mx(px(6.)).my(px(4.)).h(px(1.)).bg(th2.border).flex_none());
                         continue;
                     }
@@ -4357,6 +4672,8 @@ impl AppView {
                     out.push(
                         div()
                             .id(("menu-item", i))
+                            .w_full()
+                            .overflow_hidden()
                             .h(px(26.))
                             .flex()
                             .items_center()
@@ -4365,8 +4682,18 @@ impl AppView {
                             .text_size(px(13.))
                             .text_color(th2.text_ui)
                             .cursor_pointer()
+                            .when(sel == Some(i), |d| d.bg(th2.list_sel))
                             .hover(|this| this.bg(th2.hover))
-                            .child(SharedString::from(label.clone()))
+                            .child({
+                                let (text, keys) = split_shortcut(label);
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(text.to_string())))
+                                    .when_some(keys, |d, k| d.child(div().flex_none().ml(px(12.)).text_size(px(12.)).text_color(th2.faint).child(SharedString::from(k.to_string()))))
+                            })
                             .on_click(move |_, _, cx| {
                                 let _ = e.update(cx, |a, cx| a.apply_menu(act.clone(), cx));
                             }),
@@ -4599,6 +4926,20 @@ impl Render for AppView {
         self.own_window = Some(window.window_handle());
         self.pump(cx);
         if !self.focus_lost_registered {
+            // An open menu takes Escape, the arrow keys and Enter before key
+            // bindings do (the editor's own Up/Down/Enter would win otherwise).
+            let me = cx.entity().downgrade();
+            let wid = window.window_handle().window_id();
+            let sub = cx.intercept_keystrokes(move |ev, window, cx| {
+                if window.window_handle().window_id() != wid || ev.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = ev.keystroke.key.clone();
+                if me.update(cx, |a, cx| a.menu_key(&key, cx)).unwrap_or(false) {
+                    cx.stop_propagation();
+                }
+            });
+            self._subs.push(sub);
             self.focus_lost_registered = true;
             let sub = cx.on_focus_lost(window, |this: &mut AppView, window, cx| {
                 let fh = this.root_focus.clone();
@@ -4713,28 +5054,13 @@ impl Render for AppView {
         // (default: the active editor), falling back to the root so app-level
         // actions always dispatch.
         if !had_pending_focus && (window.focused(cx).is_none() || self.root_focus.is_focused(window)) {
-            let mut requested = false;
-            match &self.last_focused {
-                Some(LastFocus::Editor(p)) if self.docs.contains_key(p) => {
-                    self.focus_editor = Some(p.clone());
-                    requested = true;
-                }
-                Some(LastFocus::Terminal(n)) if self.terms.contains_key(n) => {
-                    self.focus_term = Some(*n);
-                    requested = true;
-                }
-                _ => {}
-            }
-            if !requested {
-                if let Some(p) = self.active_doc.clone().filter(|p| self.docs.contains_key(p)) {
-                    self.focus_editor = Some(p);
-                    requested = true;
-                }
-            }
-            if !requested {
-                let fh = self.root_focus.clone();
-                window.focus(&fh, cx);
-            }
+            let want = match &self.last_focused {
+                Some(LastFocus::Editor(p)) if self.docs.contains_key(p) => Some(Tab::Editor(p.clone())),
+                Some(LastFocus::Terminal(n)) if self.terms.contains_key(n) => Some(Tab::Terminal(*n)),
+                _ => self.active_doc.clone().filter(|p| self.docs.contains_key(p)).map(Tab::Editor),
+            };
+            let target = self.layout.focus_target(want.as_ref(), self.focused_leaf);
+            self.focus_now(target, window, cx);
         }
         // active doc / focused leaf from actual focus (visible editors only)
         {
@@ -4806,6 +5132,7 @@ impl Render for AppView {
             .bg(frame_grad)
             .key_context("Slate")
             .track_focus(&self.root_focus)
+
             .text_size(px(13.))
             .text_color(th.text_ui)
             .font_family(crate::icons::UI_FAMILY);
@@ -4972,7 +5299,7 @@ impl Render for AppView {
         }
 
         // menu, dialogs, toast
-        root_el = root_el.child(self.menu_element(cx));
+        root_el = root_el.child(self.menu_element(window, cx));
         root_el = root_el.child(self.dialogs_element(cx));
         if let Some(t) = self.toast_element() {
             root_el = root_el.child(t);
@@ -5217,6 +5544,127 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split(id: u64, a: Node, b: Node) -> Node {
+        Node { id, kind: NodeKind::Split { dir: Dir::Col, ratio: 0.7, a: Box::new(a), b: Box::new(b) } }
+    }
+    fn showing(mut n: Node, tab: &Tab) -> Node {
+        if let NodeKind::Leaf { tabs, active } = &mut n.kind {
+            *active = tabs.iter().position(|t| t == tab).unwrap();
+        }
+        n
+    }
+
+    #[test]
+    fn file_tree_menus_fit_files_and_folders() {
+        let labels = |v: &[(String, MenuAction)]| v.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
+        let f = tree_menu_items(Path::new("/w/src/a.rs"), "src/a.rs", false, false);
+        assert_eq!(labels(&f), ["Open", "Open to the Side", MENU_SEP, "Open Folder in Terminal", MENU_SEP, "Copy Path", "Copy Relative Path"]);
+        // A file's terminal starts in its folder.
+        assert!(f.iter().any(|(_, a)| matches!(a, MenuAction::TerminalAt(d) if d == Path::new("/w/src"))));
+        let d = tree_menu_items(Path::new("/w/src"), "src", true, true);
+        assert_eq!(labels(&d), ["Collapse", "Open in Terminal", MENU_SEP, "Copy Path", "Copy Relative Path"]);
+        assert!(matches!(&d[0].1, MenuAction::ToggleFolder(r) if r == "src"));
+        assert_eq!(labels(&tree_menu_items(Path::new("/w/src"), "src", true, false))[0], "Expand");
+    }
+
+    #[test]
+    fn menus_open_where_they_fit() {
+        use gpui::{point, size};
+        let view = size(px(1000.), px(800.));
+        let menu = size(px(230.), px(200.));
+        // Room to the right and below: at the pointer.
+        assert_eq!(menu_origin(point(px(100.), px(100.)), menu, view), point(px(100.), px(100.)));
+        // Near the right edge: to the left of the pointer.
+        assert_eq!(menu_origin(point(px(900.), px(100.)), menu, view), point(px(670.), px(100.)));
+        // Near the bottom: above the pointer.
+        assert_eq!(menu_origin(point(px(100.), px(700.)), menu, view), point(px(100.), px(500.)));
+        // Taller than the room above and below: kept inside the window.
+        let tall = size(px(230.), px(700.));
+        assert_eq!(menu_origin(point(px(100.), px(400.)), tall, view), point(px(100.), px(4.)));
+        // Item heights: two items and a separator, plus padding and border.
+        assert_eq!(menu_size(&["Cut", MENU_SEP, "Copy"], None).height, px(26. + 9. + 26. + 10.));
+    }
+
+    #[test]
+    fn arrow_keys_walk_menu_items_past_separators() {
+        let items = ["Cut", "Copy", MENU_SEP, "Select All"];
+        assert_eq!(menu_step(&items, None, true), Some(0));
+        assert_eq!(menu_step(&items, None, false), Some(3));
+        assert_eq!(menu_step(&items, Some(1), true), Some(3));
+        assert_eq!(menu_step(&items, Some(3), false), Some(1));
+        assert_eq!(menu_step(&items, Some(3), true), Some(0));
+        assert_eq!(menu_step(&[MENU_SEP], None, true), None);
+    }
+
+    #[test]
+    fn the_editor_menu_shows_the_editors_own_keys() {
+        use crate::editor::{EdCopy, EdGotoDef, EdToggleComment};
+        let defs = keymap(MAC).1;
+        let p = if MAC { "⌘" } else { "Ctrl+" };
+        assert_eq!(editor_shortcut(&defs, &EdCopy), format!("{p}C"));
+        assert_eq!(editor_shortcut(&defs, &EdToggleComment), format!("{p}/"));
+        assert_eq!(editor_shortcut(&defs, &EdGotoDef), "F12");
+    }
+
+    #[test]
+    fn menu_labels_carry_their_shortcut() {
+        assert_eq!(split_shortcut("Zoom In   Ctrl+="), ("Zoom In", Some("Ctrl+=")));
+        assert_eq!(split_shortcut("Reset Layout"), ("Reset Layout", None));
+        assert_eq!(split_shortcut("Go to Definition   "), ("Go to Definition   ", None));
+    }
+
+    #[test]
+    fn the_tab_strip_follows_the_active_tab() {
+        // First frame, another tab activated, tabs opened or closed: bring the
+        // active tab into view. Otherwise leave the user's own scrolling alone.
+        assert!(tab_strip_should_scroll(None, 0, 3));
+        assert!(!tab_strip_should_scroll(Some((2, 5)), 2, 5));
+        assert!(tab_strip_should_scroll(Some((2, 5)), 3, 5));
+        assert!(tab_strip_should_scroll(Some((2, 5)), 2, 6));
+        assert!(tab_strip_should_scroll(Some((2, 5)), 2, 4));
+    }
+
+    #[test]
+    fn tab_strip_overflow_shows_on_the_hidden_side() {
+        use gpui::{point, size};
+        let b = |x: f32, w: f32| Bounds::new(point(px(x), px(0.)), size(px(w), px(28.)));
+        let view = b(100., 400.); // 100..500
+        let (first, last) = (b(102., 80.), b(800., 80.)); // content 102..880
+        let at = |x: f32| point(px(x), px(0.));
+        assert_eq!(tab_overflow(view, Some(first), Some(last), at(0.)), (false, true));
+        assert_eq!(tab_overflow(view, Some(first), Some(last), at(-100.)), (true, true));
+        assert_eq!(tab_overflow(view, Some(first), Some(last), at(-380.)), (true, false));
+        // Everything fits; nothing laid out yet.
+        assert_eq!(tab_overflow(view, Some(first), Some(b(300., 80.)), at(0.)), (false, false));
+        assert_eq!(tab_overflow(view, None, None, at(0.)), (false, false));
+    }
+
+    #[test]
+    fn focus_returns_to_what_is_showing() {
+        let a = Tab::Editor(PathBuf::from("/w/a.py"));
+        let b = Tab::Editor(PathBuf::from("/w/b.py"));
+        let main = Node::leaf(1, vec![a.clone(), Tab::SearchResults, b.clone()]);
+        let term = Node::leaf(2, vec![Tab::Terminal(7)]);
+
+        // The tab that had focus is still showing: it gets focus back.
+        let l = split(3, showing(main.clone(), &a), term.clone());
+        assert_eq!(l.focus_target(Some(&a), None), Some(a.clone()));
+        assert_eq!(l.focus_target(Some(&Tab::Terminal(7)), None), Some(Tab::Terminal(7)));
+
+        // The editor that had focus is now behind Search Results: focus goes to
+        // Search Results, the tab on screen, instead of switching tabs.
+        let l = split(3, showing(main.clone(), &Tab::SearchResults), term.clone());
+        assert_eq!(l.focus_target(Some(&a), None), Some(Tab::SearchResults));
+
+        // The tab that had focus is gone (closed, or a hidden terminal):
+        // whatever the hinted group shows now, else the first group's tab.
+        let l = split(3, showing(main.clone(), &b), Node::leaf(2, vec![Tab::Terminal(8)]));
+        assert_eq!(l.focus_target(Some(&Tab::Terminal(7)), Some(1)), Some(b.clone()));
+        assert_eq!(l.focus_target(Some(&Tab::Terminal(7)), Some(2)), Some(Tab::Terminal(8)));
+        assert_eq!(l.focus_target(None, None), Some(b.clone()));
+        assert_eq!(l.focus_target(None, Some(99)), Some(b));
+    }
 
     #[test]
     fn key_labels_format_per_platform() {
