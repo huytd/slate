@@ -31,7 +31,7 @@ Proof: [`proof/ui-4/`](proof/ui-4/).
 keys). A new smoke step toggles a comment through the menu with the
 keyboard: it fails on round 3 and passes now. Smoke 19/19.
 
-**Results.** PERF_SUMMARY
+**Results.** 0 improved, 0 regressed, 39 unchanged. The keystroke interceptor sees every key but returns at once when no menu is open; typing latency in a small file is 32.5 → 34.3 ms, within its run-to-run noise (it went the other way in round 2).
 
 ## UI round 3: find-in-files results read like code
 
