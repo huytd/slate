@@ -1,6 +1,7 @@
 //! Quick-open palette: files, workspace symbols (#), file symbols (@), go to line (:), commands (>).
 
 use std::cell::RefCell;
+use std::path::{Component, Path, PathBuf};
 
 use gpui::{
     AnyElement, App as GpuiApp, Context, Div, Entity, IntoElement, KeyDownEvent,
@@ -59,6 +60,33 @@ pub enum Target {
     Sym(Symbol),
     Line(usize),
     Cmd(usize),
+    /// Save the never-saved buffer at `.0` as `.1` (None: the name typed is not usable).
+    SaveAs(PathBuf, Option<PathBuf>),
+}
+
+/// Where "Save as" puts `input`: a path relative to the workspace `root`.
+/// Refuses empty names, directories, paths leaving the workspace, and
+/// anything that already exists (so naming a buffer never overwrites a file).
+pub fn save_as_target(root: &Path, input: &str, exists: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+    let name = input.trim();
+    if name.is_empty() {
+        return Err("Type a file name, relative to the workspace".into());
+    }
+    if name.ends_with('/') || name.ends_with('\\') {
+        return Err(format!("{name} is a folder; add a file name"));
+    }
+    let rel = Path::new(name);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+        return Err("Use a path inside the workspace".into());
+    }
+    let path: PathBuf = std::iter::once(root.as_os_str()).chain(rel.components().filter_map(|c| match c {
+        Component::Normal(x) => Some(x),
+        _ => None,
+    })).collect();
+    if exists(&path) {
+        return Err(format!("{name} already exists"));
+    }
+    Ok(path)
 }
 
 #[derive(Clone)]
@@ -80,6 +108,8 @@ pub struct Palette {
     pub file_syms: Vec<Symbol>,
     pub defs: Option<(String, Vec<Symbol>)>,
     pub line_count: usize,
+    /// "Save as" mode: (the buffer being named, the workspace root).
+    pub save_as: Option<(PathBuf, PathBuf)>,
     pub scroll: UniformListScrollHandle,
 }
 
@@ -100,6 +130,7 @@ impl Palette {
             file_syms: vec![],
             defs: None,
             line_count: 0,
+            save_as: None,
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -112,6 +143,7 @@ impl Palette {
     }
 
     pub fn show_with(&mut self, prefix: &str, cx: &mut Context<AppView>) {
+        self.save_as = None;
         self.open = true;
         self.selected = 0;
         self.focus_pending = true;
@@ -123,7 +155,15 @@ impl Palette {
         self.input.update(cx, |t, cx| t.set_content(prefix, cx));
     }
 
+    /// Ask for a name for the never-saved buffer `doc`.
+    pub fn show_save_as(&mut self, doc: PathBuf, root: PathBuf, cx: &mut Context<AppView>) {
+        self.show_with("", cx);
+        self.defs = None;
+        self.save_as = Some((doc, root));
+    }
+
     pub fn show_defs(&mut self, name: String, defs: Vec<Symbol>, cx: &mut Context<AppView>) {
+        self.save_as = None;
         self.defs = Some((name, defs));
         self.open = true;
         self.selected = 0;
@@ -135,6 +175,7 @@ impl Palette {
     pub fn close(&mut self) {
         self.open = false;
         self.defs = None;
+        self.save_as = None;
     }
 
     fn rebuild(&mut self, src: &Sources, input: &str) {
@@ -142,6 +183,14 @@ impl Palette {
         self.selected = 0;
         let q = input;
         self.items.clear();
+        if let Some((doc, root)) = &self.save_as {
+            let (label, to) = match save_as_target(root, q, |p| p.exists()) {
+                Ok(to) => (format!("Save as {}", q.trim()), Some(to)),
+                Err(why) => (why, None),
+            };
+            self.items.push(Item { label, detail: String::new(), sym: None, target: Target::SaveAs(doc.clone(), to), paths: false });
+            return;
+        }
         if let Some((_, defs)) = &self.defs {
             let names: Vec<String> = defs.iter().map(|s| format!("{} {}", s.name, s.path)).collect();
             let order: Vec<usize> = if q.is_empty() { (0..defs.len()).collect() } else { fuzzy(q, names.iter().map(|s| s.as_str()), true, 200).into_iter().map(|x| x.0).collect() };
@@ -247,13 +296,15 @@ impl Palette {
         }
         let th = th.clone();
         let w = (f32::from(window.bounds().size.width) * 0.5).clamp(460.0, 680.0);
-        let hint = match &self.defs {
-            Some((name, d)) => format!("{} definitions of ‘{name}’", d.len()),
-            None => "Search files by name (# symbols, @ in file, : line, > commands)".into(),
+        let hint = match (&self.defs, &self.save_as) {
+            (_, Some(_)) => "Save as… (path relative to the workspace)".to_string(),
+            (Some((name, d)), _) => format!("{} definitions of ‘{name}’", d.len()),
+            (None, None) => "Search files by name (# symbols, @ in file, : line, > commands)".into(),
         };
         self.input.update(cx, |t, _| t.placeholder = hint.clone().into());
 
         let glyph = match input_text.chars().next() {
+            _ if self.save_as.is_some() => icons::GO_TO_FILE,
             Some('#') | Some('@') => icons::SYMBOL_CLASS,
             Some('>') => icons::ARROW_RIGHT,
             Some(':') => icons::GO_TO_FILE,
@@ -460,4 +511,22 @@ pub fn push_recent(r: &mut Recent, rel: &str) {
     r.retain(|x| x != rel);
     r.insert(0, rel.to_string());
     r.truncate(30);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_as_names_a_new_file_inside_the_workspace() {
+        let root = Path::new("/ws");
+        let none = |_: &Path| false;
+        assert_eq!(save_as_target(root, " notes/a.py ", none), Ok(PathBuf::from("/ws/notes/a.py")));
+        assert_eq!(save_as_target(root, "./a.rs", none), Ok(PathBuf::from("/ws/a.rs")));
+        for bad in ["", "   ", "notes/", "../a.py", "/etc/passwd", "a/../../b"] {
+            assert!(save_as_target(root, bad, none).is_err(), "{bad:?} accepted");
+        }
+        let taken = |p: &Path| p == Path::new("/ws/README.md");
+        assert!(save_as_target(root, "README.md", taken).unwrap_err().contains("already exists"));
+    }
 }

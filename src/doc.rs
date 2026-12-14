@@ -63,8 +63,11 @@ pub struct Doc {
     pub flash: Option<(usize, Instant)>,
     pub read_only: bool,
     pub message: Option<String>,
-    /// The char after the cursor was auto-inserted as a closing pair.
-    auto_pair_pending: bool,
+    /// Positions of closing brackets that typing an opener inserted and that
+    /// are still in the text, kept in step with edits (`splice`). Typing the
+    /// same closer right before one of them steps over it instead of adding
+    /// a second.
+    auto_closers: Vec<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
     pub find: Option<FindBar>,
@@ -213,7 +216,7 @@ impl Doc {
             flash: None,
             read_only: false,
             message: None,
-            auto_pair_pending: false,
+            auto_closers: vec![],
             scroll_y: 0.0,
             scroll_x: 0.0,
             find: None,
@@ -250,6 +253,15 @@ impl Doc {
             Err(_) => {} // new file
         }
         d
+    }
+
+    /// Give the buffer a new path (Save As on a never-saved tab). Its
+    /// language follows the new name: highlighting and symbols start over.
+    pub fn rename(&mut self, path: PathBuf, rel: String) {
+        self.path = path;
+        self.rel = rel;
+        self.hl = HlCache::new();
+        self.dirty_from = Some(0);
     }
 
     pub fn dirty(&self) -> bool {
@@ -360,6 +372,15 @@ impl Doc {
     /// The only place the text changes: replace `remove` chars at `at` with
     /// `insert`, then bring the per-line caches up to date for just those lines.
     fn splice(&mut self, at: usize, remove: usize, insert: &str) {
+        let n = insert.chars().count();
+        self.auto_closers.retain_mut(|p| {
+            if *p >= at + remove {
+                *p = *p - remove + n;
+                true
+            } else {
+                *p < at
+            }
+        });
         let line = self.rope.char_to_line(at);
         if !self.lines.ready && self.hl.is_unused() {
             // Nothing cached yet: the next query rebuilds from scratch anyway.
@@ -604,9 +625,9 @@ impl Doc {
             if matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
                 && self.cursor < self.rope.len_chars()
                 && self.rope.char(self.cursor) == c
-                && self.auto_pair_pending
+                && let Some(i) = self.auto_closers.iter().position(|&p| p == self.cursor)
             {
-                self.auto_pair_pending = false;
+                self.auto_closers.remove(i);
                 self.cursor += 1;
                 self.reveal = Some(Reveal::Minimal);
                 return;
@@ -618,7 +639,6 @@ impl Doc {
         self.anchor = None;
         self.want_x = None;
         self.reveal = Some(Reveal::Minimal);
-        self.auto_pair_pending = false;
     }
 
     /// Type one character, auto-closing brackets when the next char is blank.
@@ -643,7 +663,7 @@ impl Doc {
             if next.is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';')) {
                 self.insert(&format!("{c}{cl}"));
                 self.cursor -= 1;
-                self.auto_pair_pending = true;
+                self.auto_closers.push(self.cursor);
                 return;
             }
         }
@@ -1165,6 +1185,61 @@ mod tests {
         d.rope = Rope::from_str(s);
         d.saved_text = s.to_string();
         d
+    }
+
+    fn typed(s: &str) -> Doc {
+        let mut d = doc("");
+        for c in s.chars() {
+            if c == '\n' {
+                d.newline();
+            } else {
+                d.type_char(c);
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn typing_a_closing_bracket_steps_over_the_auto_inserted_one() {
+        for s in ["foo(x)", "f'{name}'", "((a, b))", "a[i](j)", "{ x: [1, 2] }", "g(h(1), [2])"] {
+            let d = typed(s);
+            assert_eq!(d.rope.to_string(), s, "typing {s:?}");
+            assert_eq!(d.cursor, s.chars().count(), "caret after typing {s:?}");
+        }
+        // A closer nobody auto-inserted is typed as is.
+        assert_eq!(typed("a)").rope.to_string(), "a)");
+        // Once Enter moves the closer to its own line, ")" is a new character.
+        assert_eq!(typed("f(\n)").rope.to_string(), "f(\n    )\n)");
+    }
+
+    #[test]
+    fn undo_forgets_auto_inserted_closers() {
+        let mut d = typed("(");
+        d.undo();
+        assert_eq!(d.rope.to_string(), "");
+        for c in "x)".chars() {
+            d.type_char(c);
+        }
+        assert_eq!(d.rope.to_string(), "x)");
+    }
+
+    #[test]
+    fn renaming_a_buffer_changes_its_language_and_save_target() {
+        let dir = std::env::temp_dir().join(format!("slate-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut d = Doc::empty(dir.join("untitled"), "untitled".into());
+        for c in "def greet():\n    pass\n".chars() {
+            d.type_char(c);
+        }
+        assert!(d.symbols().is_empty(), "no language before it has a name");
+        d.rename(dir.join("notes/hello.py"), "notes/hello.py".into());
+        let names: Vec<String> = d.symbols().iter().map(|s| s.name.to_string()).collect();
+        assert_eq!(names, ["greet"]);
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("notes/hello.py")).unwrap(), "def greet():\n    pass\n");
+        assert!(!dir.join("untitled").exists());
+        assert!(!d.dirty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

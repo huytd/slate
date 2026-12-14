@@ -147,6 +147,13 @@ xdotool mousemove 1127 90 click 1; settle
 check "changes panel → diff → viewed" 10-diff.png "sessions.py marked viewed in .git/git-review" \
   bash -c "grep -q 'requests/sessions.py' '$FX/.git/git-review/viewed.json' 2>/dev/null"
 
+# 9. New tab (Ctrl+T), save: asks for a name instead of writing "untitled".
+# The text has nested brackets: typing each closer steps over the auto-inserted one.
+key ctrl+t; settle; typ "print(len([x]))"; key ctrl+s; settle; typ "notes/hello.py"; settle 0.5
+shot "$OUT/11-save-as.png"; key Return; settle
+check "new tab → save as" 11-save-as.png "notes/hello.py == 'print(len([x]))'; no file named untitled" \
+  bash -c "[ \"\$(cat '$FX/notes/hello.py' 2>/dev/null)\" = 'print(len([x]))' ] && [ ! -e '$FX/untitled' ]"
+
 ERRS=$(log_errors "$OUT/app.log")
 check "no errors logged" "" "$(echo "$ERRS" | grep -c . || true) error lines" test -z "$ERRS"
 
