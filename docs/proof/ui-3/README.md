@@ -58,4 +58,4 @@ After:
 
 ## Speed
 
-[`perf-ab.md`](perf-ab.md), against round 2: PERF_SUMMARY
+[`perf-ab.md`](perf-ab.md), against round 2: 0 improved, 0 regressed, 39 unchanged. Project search (`search.project_common_word`, which now also sorts its results) went 79.3 → 81.8 ms, within noise. Drawing results is not in the benchmarks; blocks are highlighted only as they scroll into view, once.
