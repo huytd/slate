@@ -4952,7 +4952,8 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
         }};
     }
     // ── editor context ──
-    let ed = Some("SlateEditor");
+    // Not inside the find bar: keys typed there must not edit the document.
+    let ed = Some("SlateEditor && !FindBar");
     bind!("left".to_string(), EdLeft, ed);
     bind!("right".to_string(), EdRight, ed);
     bind!("up".to_string(), EdUp, ed);
@@ -5024,6 +5025,11 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
     if !mac {
         bind!("ctrl-y".to_string(), EdRedo, ed);
     }
+    // ── find bar (inside the editor) ──
+    let fb = Some("FindBar");
+    bind!("tab".to_string(), FindNextField, fb);
+    bind!("shift-tab".to_string(), FindPrevField, fb);
+    bind!("shift-enter".to_string(), FindPrevMatch, fb);
     // ── single-line input context ──
     let inp = Some("SlateInput");
     bind!("left".to_string(), InputLeft, inp);
@@ -5129,6 +5135,34 @@ mod tests {
         assert_eq!(format_keys("ctrl-shift-`", false), "Ctrl+Shift+`");
         assert_eq!(format_keys("shift-f12", false), "Shift+F12");
         assert_eq!(format_keys("f12", true), "F12");
+    }
+
+    /// Whether a binding with context `ctx` fires for focus inside `stack`
+    /// (outermost first), the way GPUI's dispatch decides (`depth_of`).
+    fn fires(ctx: &str, stack: &[&str]) -> bool {
+        let pred = gpui::KeyBindingContextPredicate::parse(ctx).unwrap();
+        let stack: Vec<gpui::KeyContext> = stack.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+        pred.depth_of(&stack).is_some()
+    }
+
+    #[test]
+    fn editor_keys_do_not_reach_the_document_from_the_find_bar() {
+        let (_, defs) = keymap(false);
+        let editor = ["Slate", "SlateEditor"];
+        let find_input = ["Slate", "SlateEditor", "FindBar", "SlateInput"];
+        let mut n = 0;
+        for d in defs.iter().filter(|d| d.ctx.is_some_and(|c| c.contains("SlateEditor"))) {
+            let ctx = d.ctx.unwrap();
+            assert!(fires(ctx, &editor), "{} should work in the editor", d.keys);
+            assert!(!fires(ctx, &find_input), "{} would edit the document from the find bar", d.keys);
+            n += 1;
+        }
+        assert!(n > 50, "only {n} editor bindings");
+        // Tab moves between the find bar's fields; Shift+Enter goes to the previous match.
+        for keys in ["tab", "shift-tab", "shift-enter"] {
+            let d = defs.iter().find(|d| d.keys == keys && d.ctx == Some("FindBar")).expect(keys);
+            assert!(fires(d.ctx.unwrap(), &find_input), "{keys}");
+        }
     }
 
     #[test]
