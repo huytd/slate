@@ -23,7 +23,7 @@ could be past the right edge, with nothing showing there were more tabs.
 and counts the active tab's highlight in the tab bar: 0 px on main (fails),
 ~1500 px now. Smoke 17/17.
 
-**Results.** PERF_SUMMARY
+**Results.** 0 improved, 0 regressed, 39 unchanged (each change within its run-to-run noise; idle checks still 0 renders and 0 frames).
 
 ## UI round 1: the keyboard goes where you're looking
 

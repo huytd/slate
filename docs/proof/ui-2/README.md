@@ -43,4 +43,4 @@ After:
 
 ## Speed
 
-[`perf-ab.md`](perf-ab.md), against round 1: PERF_SUMMARY
+[`perf-ab.md`](perf-ab.md), against round 1: 0 improved, 0 regressed, 39 unchanged (each change within its run-to-run noise; idle checks still 0 renders and 0 frames).
