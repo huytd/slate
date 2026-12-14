@@ -70,5 +70,9 @@ the top, an added block in the middle, a deletion near the bottom.
 
 ## Speed
 
-`perf-ab.sh` against main, 5 interleaved runs a side:
-[`perf-ab.md`](perf-ab.md).
+`perf-ab.sh` against main, 5 interleaved runs a side
+([`perf-ab.md`](perf-ab.md), raw: [`diffview.json`](diffview.json)): 0 improved,
+0 regressed, 39 unchanged. `doc.keystroke_frame_minimap.huge`, the editor
+frame with the minimap on (which now draws change bands), is 2.25 → 2.29 ms,
+within noise. (The table labels the new side `01fec90`, the merge of this
+branch. It was built from the identical tree before the merge.)
