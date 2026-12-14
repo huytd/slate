@@ -138,13 +138,14 @@ check "terminal runs a command" 08-terminal.png "terminal-ok.txt written in work
   bash -c "grep -q smoke-ok '$FX/terminal-ok.txt' 2>/dev/null"
 
 # 8. Changes / review (Ctrl+Shift+G)
-# Clicking a changed file opens its diff (editable, so keys type into it);
-# the toolbar's ✓ marks it viewed, which is persisted under .git.
+# Clicking a changed file opens its diff, with the keyboard on it: 'v' marks
+# the file viewed, which is persisted under .git. (Were it opened as an
+# editor instead, 'v' would be typed into the file.)
 key ctrl+shift+g; settle 2
 shot "$OUT/09-changes.png"
 xdotool mousemove 1290 159 click 1; settle 1.5; shot "$OUT/10-diff.png"
-xdotool mousemove 1127 90 click 1; settle
-check "changes panel → diff → viewed" 10-diff.png "sessions.py marked viewed in .git/git-review" \
+key v; settle
+check "changes panel → diff → 'v' viewed" 10-diff.png "sessions.py marked viewed in .git/git-review" \
   bash -c "grep -q 'requests/sessions.py' '$FX/.git/git-review/viewed.json' 2>/dev/null"
 
 # 9. New tab (Ctrl+T), save: asks for a name instead of writing "untitled".

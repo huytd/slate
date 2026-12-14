@@ -588,6 +588,10 @@ pub struct AppView {
     /// requests retry while focus is still there (or nowhere/root).
     focus_editor_baseline: Option<Option<gpui::FocusHandle>>,
     focus_term_baseline: Option<Option<gpui::FocusHandle>>,
+    /// Focus the review pane once it is rendered (see `focus_editor`): what
+    /// was focused when `render` first saw the request (None until then,
+    /// Some(None) if nothing), and the frames left to try.
+    focus_review: Option<(Option<Option<gpui::FocusHandle>>, u8)>,
     /// Last editor/terminal that actually held GPUI focus; restored when
     /// focus falls back to root/nothing (startup, pane close).
     last_focused: Option<LastFocus>,
@@ -721,6 +725,7 @@ impl AppView {
             focus_editor: None,
             focus_term: None,
             focus_editor_baseline: None,
+            focus_review: None,
             focus_term_baseline: None,
             last_focused: None,
             back: vec![],
@@ -1855,11 +1860,12 @@ impl AppView {
         cx.notify();
     }
 
-    fn focus_review(&self, cx: &mut Context<Self>) {
-        if let Some(h) = cx.active_window() {
-            let fh = self.review_focus.clone();
-            let _ = h.update(cx, |_, window, cx| window.focus(&fh, cx));
-        }
+    /// Put the keyboard on the review pane. `render` does it: this is often
+    /// called from the window's own event handlers (where the window can't
+    /// be updated), and the pane may not be in the tree yet.
+    fn focus_review(&mut self, cx: &mut Context<Self>) {
+        self.focus_review = Some((None, 10));
+        cx.notify();
     }
 
     pub fn apply_review_base(&mut self, cx: &mut Context<Self>) {
@@ -1894,21 +1900,9 @@ impl AppView {
         match action {
             ReviewAction::OpenDiff(i) => {
                 self.review.open(i, false);
+                // A file always opens as its diff; `i` switches to editing it.
+                self.review.editing = false;
                 self.show_review(cx);
-                // The review pane opens editable by default: focus the working file
-                // so typing works immediately (no extra click or double-click).
-                if self.review.editing
-                    && let Some(path) = self
-                        .review
-                        .repo
-                        .as_ref()
-                        .zip(self.review.current)
-                        .and_then(|(r, c)| r.entries.get(c).map(|e| r.top.join(&e.path)))
-                {
-                    self.ensure_editor(&path, cx);
-                    self.active_doc = Some(path.clone());
-                    self.focus_editor = Some(path);
-                }
             }
             ReviewAction::OpenInEditor { rel, line } => {
                 let top = self.review.repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| self.root.clone());
@@ -3078,6 +3072,7 @@ impl AppView {
             scroll_x: self.review.scroll_x,
             active: active_range,
             fg: self.syntax.foreground(),
+            minimap: self.settings.minimap,
         };
 
         let e_focus = entity.clone();
@@ -3085,6 +3080,8 @@ impl AppView {
         let e_wheel = entity.clone();
         let e_dbl = entity.clone();
         let e_menu = entity.clone();
+        let e_drag = entity.clone();
+        let e_up = entity.clone();
         let mut wrap = div()
             .relative()
             .flex_grow(1.)
@@ -3100,7 +3097,11 @@ impl AppView {
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 let _ = e_focus.update(cx, |a, cx| {
                     a.review_focus.focus(window, cx);
-                    if ev.click_count >= 2 {
+                    if a.review.on_minimap(ev.position) {
+                        a.review.dragging_minimap = true;
+                        let n = a.review.current_fd().map(|fd| fd.lines.len()).unwrap_or(0);
+                        a.review.minimap_scroll_to(ev.position, n);
+                    } else if ev.click_count >= 2 {
                         a.review_edit_at(ev.position, cx);
                     }
                     cx.notify();
@@ -3109,6 +3110,22 @@ impl AppView {
             })
             .on_mouse_down(MouseButton::Right, move |ev, _window, cx| {
                 let _ = e_menu.update(cx, |a, cx| a.review_hunk_menu_at(ev.position, cx));
+            })
+            .on_mouse_move(move |ev, _window, cx| {
+                let _ = e_drag.update(cx, |a, cx| {
+                    if a.review.dragging_minimap {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            a.review.dragging_minimap = false;
+                            return;
+                        }
+                        let n = a.review.current_fd().map(|fd| fd.lines.len()).unwrap_or(0);
+                        a.review.minimap_scroll_to(ev.position, n);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _window, cx| {
+                let _ = e_up.update(cx, |a, _| a.review.dragging_minimap = false);
             })
             .on_scroll(move |ev, _window, cx| {
                 let _ = e_wheel.update(cx, |a, cx| {
@@ -4589,7 +4606,7 @@ impl Render for AppView {
             });
             self._subs.push(sub);
         }
-        let had_pending_focus = self.focus_editor.is_some() || self.focus_term.is_some() || self.palette.focus_pending || self.search.focus_pending;
+        let had_pending_focus = self.focus_editor.is_some() || self.focus_review.is_some() || self.focus_term.is_some() || self.palette.focus_pending || self.search.focus_pending;
         // pending focus requests
         // Focus requests for just-created entities can be dropped if the
         // element isn't in the tree yet on the first frame; retry until
@@ -4623,6 +4640,18 @@ impl Render for AppView {
                     self.focus_editor = None;
                     self.focus_editor_baseline = None;
                 }
+            }
+        }
+        if let Some((baseline, tries)) = self.focus_review.clone() {
+            let fh = self.review_focus.clone();
+            let cur = window.focused(cx);
+            let baseline = baseline.unwrap_or_else(|| cur.clone());
+            let user_took_over = cur.is_some() && cur != baseline && cur.as_ref() != Some(&fh) && !self.root_focus.is_focused(window);
+            if fh.is_focused(window) || user_took_over || self.focus_editor.is_some() || tries == 0 {
+                self.focus_review = None;
+            } else {
+                window.focus(&fh, cx);
+                self.focus_review = Some((Some(baseline), tries - 1));
             }
         }
         if self.focus_term.is_some() {
