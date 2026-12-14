@@ -4,6 +4,27 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## UI round 2: the tab strip follows the active tab
+
+Proof: [`proof/ui-2/`](proof/ui-2/).
+
+**Problem (backlog U-a).** With more tabs than fit, the tab strip never
+scrolled by itself. The tab of a file just opened, or picked with Ctrl+1…9,
+could be past the right edge, with nothing showing there were more tabs.
+
+**Change.**
+- A `ScrollHandle` per group's strip. The active tab is scrolled into view
+  when it changes or tabs are opened or closed (`tab_strip_should_scroll`);
+  otherwise the user's own scrolling is left alone.
+- A fade marks each edge with tabs hidden past it (`tab_overflow`, from the
+  last frame's layout; one extra frame after an automatic scroll).
+
+**Tests.** Unit tests for both helpers. A new smoke step opens 12 more files
+and counts the active tab's highlight in the tab bar: 0 px on main (fails),
+~1500 px now. Smoke 17/17.
+
+**Results.** PERF_SUMMARY
+
 ## UI round 1: the keyboard goes where you're looking
 
 Proof: [`proof/ui-1/`](proof/ui-1/).
@@ -418,6 +439,5 @@ Candidates found while working. Pick from here, and add to it.
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
-| U-a | ui | With more tabs than fit, the active tab can sit past the right edge, hidden behind the overflow `…`: opening a file shows its content but not its tab. | UI audit, `20-many-tabs` |
 | U-b | ui | Find-in-files results show each line without its indentation or syntax colours, so code structure is hard to read. | UI audit, `11-find-in-files` |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
