@@ -4,6 +4,28 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## UI round 3: find-in-files results read like code
+
+Proof: [`proof/ui-3/`](proof/ui-3/).
+
+**Problem (backlog U-b).** Result lines lost their indentation and colours,
+so a match's surrounding structure was unreadable. Files also came in a
+different order each run (ripgrep searches in parallel).
+
+**Change.**
+- Each result block keeps its indentation, minus the indent all its lines
+  share (`block_dedent`).
+- Each block is highlighted with its file's syntax, once, when it scrolls
+  into view, and cached per result set. `hit_runs` merges the syntax runs
+  with the match spans.
+- Results are sorted by path in `expand_context`.
+
+**Tests.** Unit tests for the dedent, run merging and path order. A new
+smoke step clicks the third row of a two-file search and expects
+`models.py:772`. Smoke 18/18.
+
+**Results.** PERF_SUMMARY
+
 ## UI round 2: the tab strip follows the active tab
 
 Proof: [`proof/ui-2/`](proof/ui-2/).
@@ -439,5 +461,4 @@ Candidates found while working. Pick from here, and add to it.
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
-| U-b | ui | Find-in-files results show each line without its indentation or syntax colours, so code structure is hard to read. | UI audit, `11-find-in-files` |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
