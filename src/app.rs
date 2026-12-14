@@ -564,7 +564,7 @@ pub struct MenuState {
     sel: Option<usize>,
 }
 
-const MENU_W: f32 = 230.0;
+const MENU_W: f32 = 250.0;
 const MENU_ITEM_H: f32 = 26.0;
 const MENU_SEP_H: f32 = 9.0;
 const MENU_PAD: f32 = 4.0;
@@ -610,6 +610,27 @@ fn menu_step(labels: &[&str], sel: Option<usize>, down: bool) -> Option<usize> {
     None
 }
 
+/// A file tree row's menu: open a file (here or in a new group to the
+/// right), a terminal in the folder, the path.
+fn tree_menu_items(abs: &Path, rel: &str, is_dir: bool, expanded: bool) -> Vec<(String, MenuAction)> {
+    let sep = || (MENU_SEP.to_string(), MenuAction::HidePanel);
+    let mut v = vec![];
+    if is_dir {
+        v.push((if expanded { "Collapse" } else { "Expand" }.to_string(), MenuAction::ToggleFolder(rel.to_string())));
+        v.push(("Open in Terminal".into(), MenuAction::TerminalAt(abs.to_path_buf())));
+    } else {
+        v.push(("Open".into(), MenuAction::OpenFile(abs.to_path_buf())));
+        v.push(("Open to the Side".into(), MenuAction::OpenToSide(abs.to_path_buf())));
+        v.push(sep());
+        let dir = abs.parent().unwrap_or(abs).to_path_buf();
+        v.push(("Open Folder in Terminal".into(), MenuAction::TerminalAt(dir)));
+    }
+    v.push(sep());
+    v.push(("Copy Path".into(), MenuAction::CopyPath(abs.to_path_buf())));
+    v.push(("Copy Relative Path".into(), MenuAction::CopyRel(abs.to_path_buf())));
+    v
+}
+
 /// A menu label and its shortcut, written as "Label   Shortcut".
 fn split_shortcut(label: &str) -> (&str, Option<&str>) {
     match label.split_once("   ") {
@@ -646,6 +667,10 @@ enum MenuAction {
     RevertFile(usize),
     RevertHunk(usize, usize),
     Editor(PathBuf, crate::editor::EdMenu),
+    OpenFile(PathBuf),
+    OpenToSide(PathBuf),
+    TerminalAt(PathBuf),
+    ToggleFolder(String),
 }
 
 struct DragSplit {
@@ -1474,12 +1499,18 @@ impl AppView {
     }
 
     fn new_terminal(&mut self, cx: &mut Context<Self>) {
+        self.new_terminal_in(None, cx);
+    }
+
+    /// A new terminal tab, started in `dir` if given (else as `new_terminal`).
+    fn new_terminal_in(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if !self.hidden_panel.is_empty() {
             self.toggle_panel(cx);
         }
         let n = self.next_term_id();
         // Inherit the focused terminal's cwd (OSC 7) when opening a sibling.
-        let cwd = self
+        let cwd = dir.filter(|p| p.is_dir()).unwrap_or_else(|| self
+
             .focused_leaf
             .and_then(|l| self.layout.find_leaf(l))
             .and_then(|l| l.active_tab())
@@ -1491,7 +1522,7 @@ impl AppView {
                 }
             })
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.root.clone());
+            .unwrap_or_else(|| self.root.clone()));
         self.ensure_term_cwd(n, &cwd, cx);
         let tab = Tab::Terminal(n);
         match self.terminal_leaf() {
@@ -2166,6 +2197,13 @@ impl AppView {
         true
     }
 
+    /// Right-click on a file tree row (`rel` to the workspace root).
+    pub fn open_tree_menu(&mut self, rel: String, is_dir: bool, expanded: bool, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let abs = self.root.join(&rel);
+        let items = tree_menu_items(&abs, &rel, is_dir, expanded);
+        self.open_menu(pos, items, None, cx);
+    }
+
     /// The editor's right-click menu for the file at `path`.
     fn editor_menu_items(&self, path: &Path, cx: &GpuiApp) -> Vec<(String, MenuAction)> {
         use crate::editor::{EdCopy, EdCut, EdFindRefs, EdGotoDef, EdMenu, EdPaste, EdSelectAll, EdToggleComment};
@@ -2312,6 +2350,34 @@ impl AppView {
         self.menu = None;
         match action {
             MenuAction::HidePanel => {}
+            MenuAction::OpenFile(p) => self.open(&p, None, 0, true, cx),
+            MenuAction::OpenToSide(p) => {
+                // In a new group to the right of the editor area's current
+                // one. A file already open there moves over, unless it is
+                // that group's only tab (it can't leave the group empty).
+                let tab = Tab::Editor(p.clone());
+                let here = self.editor_leaf().unwrap_or_else(|| self.layout.first_leaf());
+                let shows_only_welcome = self.layout.find_leaf(here).is_some_and(|l| matches!(&l.kind, NodeKind::Leaf { tabs, .. } if tabs.iter().all(|t| *t == Tab::Welcome)));
+                match self.layout.leaf_of_tab(&tab) {
+                    _ if shows_only_welcome => self.open(&p, None, 0, true, cx),
+                    None => {
+                        self.ensure_editor(&p, cx);
+                        self.split_leaf_off(tab, here, Dir::Row, cx);
+                    }
+                    Some(leaf) if self.layout.find_leaf(leaf).is_some_and(|l| matches!(&l.kind, NodeKind::Leaf { tabs, .. } if tabs.len() > 1)) => {
+                        self.layout.remove_tab(&tab);
+                        let here = self.layout.leaf_of_tab(&tab).or(self.editor_leaf()).unwrap_or_else(|| self.layout.first_leaf());
+                        self.split_leaf_off(tab, here, Dir::Row, cx);
+                    }
+                    Some(_) => {
+                        self.focus_tab(&tab);
+                    }
+                }
+                self.active_doc = Some(p.clone());
+                self.focus_editor = Some(p);
+            }
+            MenuAction::TerminalAt(dir) => self.new_terminal_in(Some(dir), cx),
+            MenuAction::ToggleFolder(rel) => self.tree.toggle(rel),
             MenuAction::Editor(p, cmd) => {
                 if let Some(e) = self.docs.get(&p).cloned() {
                     e.update(cx, |v, cx| v.menu_command(cmd, cx));
@@ -3799,7 +3865,7 @@ impl AppView {
                             a.open_menu(ev.position, items, Some(360.0), cx);
                         });
                     })
-                    .tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx)),
+                    .when(self.menu.is_none(), |d| d.tooltip(move |_, cx| tooltip_any("Settings".into(), th_gear.clone(), cx))),
             );
         }
         rail.into_any_element()
@@ -3923,7 +3989,7 @@ impl AppView {
                 } else {
                     let status = self.review.statuses();
                     let active = self.active_doc.clone();
-                    col = col.child(self.tree.element(&th, active.as_deref(), &status, &entity));
+                    col = col.child(self.tree.element(&th, active.as_deref(), &status, self.menu.is_some(), &entity));
                 }
                 let _ = window;
                 col.into_any_element()
@@ -4606,6 +4672,8 @@ impl AppView {
                     out.push(
                         div()
                             .id(("menu-item", i))
+                            .w_full()
+                            .overflow_hidden()
                             .h(px(26.))
                             .flex()
                             .items_center()
@@ -4616,7 +4684,16 @@ impl AppView {
                             .cursor_pointer()
                             .when(sel == Some(i), |d| d.bg(th2.list_sel))
                             .hover(|this| this.bg(th2.hover))
-                            .child(SharedString::from(label.clone()))
+                            .child({
+                                let (text, keys) = split_shortcut(label);
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(text.to_string())))
+                                    .when_some(keys, |d, k| d.child(div().flex_none().ml(px(12.)).text_size(px(12.)).text_color(th2.faint).child(SharedString::from(k.to_string()))))
+                            })
                             .on_click(move |_, _, cx| {
                                 let _ = e.update(cx, |a, cx| a.apply_menu(act.clone(), cx));
                             }),
@@ -5476,6 +5553,19 @@ mod tests {
             *active = tabs.iter().position(|t| t == tab).unwrap();
         }
         n
+    }
+
+    #[test]
+    fn file_tree_menus_fit_files_and_folders() {
+        let labels = |v: &[(String, MenuAction)]| v.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
+        let f = tree_menu_items(Path::new("/w/src/a.rs"), "src/a.rs", false, false);
+        assert_eq!(labels(&f), ["Open", "Open to the Side", MENU_SEP, "Open Folder in Terminal", MENU_SEP, "Copy Path", "Copy Relative Path"]);
+        // A file's terminal starts in its folder.
+        assert!(f.iter().any(|(_, a)| matches!(a, MenuAction::TerminalAt(d) if d == Path::new("/w/src"))));
+        let d = tree_menu_items(Path::new("/w/src"), "src", true, true);
+        assert_eq!(labels(&d), ["Collapse", "Open in Terminal", MENU_SEP, "Copy Path", "Copy Relative Path"]);
+        assert!(matches!(&d[0].1, MenuAction::ToggleFolder(r) if r == "src"));
+        assert_eq!(labels(&tree_menu_items(Path::new("/w/src"), "src", true, false))[0], "Expand");
     }
 
     #[test]

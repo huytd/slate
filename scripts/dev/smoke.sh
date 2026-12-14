@@ -184,6 +184,17 @@ shot "$OUT/08-terminal.png"
 check "terminal runs a command" 08-terminal.png "terminal-ok.txt written in workspace" \
   bash -c "grep -q smoke-ok '$FX/terminal-ok.txt' 2>/dev/null"
 
+# 7b. The file tree's right-click menu on a folder: "Open in Terminal" starts
+# a shell in that folder. Down twice past Collapse/Expand, Enter. The shell
+# writes its cwd outside the workspace (the changes panel in step 8 must not
+# get a new row).
+key ctrl+shift+e; settle
+xdotool mousemove 1240 79 click 3; settle; key Down; key Down; settle 0.5; shot "$OUT/08b-tree-menu.png"
+key Return; settle 2.5
+typ "pwd > '$(cd "$OUT" && pwd)/tree-cwd.txt'"; key Return; settle 1.5
+check "tree folder menu → terminal there" 08b-tree-menu.png "shell cwd is requests/" \
+  bash -c "grep -q '/workspace/requests\$' '$OUT/tree-cwd.txt' 2>/dev/null"
+
 # 8. Changes / review (Ctrl+Shift+G)
 # Clicking a changed file opens its diff, with the keyboard on it: 'v' marks
 # the file viewed, which is persisted under .git. (Were it opened as an

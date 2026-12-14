@@ -174,14 +174,15 @@ impl FileTree {
         walk(&self.tree, 0, "", &exp, &mut self.rows);
     }
 
-    fn toggle(&mut self, key: String) {
+    pub fn toggle(&mut self, key: String) {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
         self.generation += 1;
     }
 
-    pub fn element(&mut self, th: &Theme, active: Option<&Path>, status: &HashMap<PathBuf, char>, app: &Entity<AppView>) -> AnyElement {
+    /// `menu_open`: no row tooltips then, they would cover the menu.
+    pub fn element(&mut self, th: &Theme, active: Option<&Path>, status: &HashMap<PathBuf, char>, menu_open: bool, app: &Entity<AppView>) -> AnyElement {
         let active_rel = active.and_then(|p| p.strip_prefix(&self.root_dir).ok()).map(|p| p.to_string_lossy().to_string());
         if self.rows_key != (self.expanded.len(), self.generation) {
             self.rebuild();
@@ -238,6 +239,11 @@ impl FileTree {
                             cx.notify();
                         });
                     });
+                    let (key, t) = (rel.clone(), app_t.clone());
+                    row = row.on_mouse_down(gpui::MouseButton::Right, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let _ = t.update(cx, |a, cx| a.open_tree_menu(key.clone(), true, open, ev.position, cx));
+                    });
                 } else {
                     let (g, gc) = file_icon(name);
                     row = row.child(div().w(px(24.)).flex_none().flex().items_center().justify_center().child(icons::icon_el(g, 15.0, gc)));
@@ -249,9 +255,16 @@ impl FileTree {
                     }
                     let click = open_action(&app_t, root_dir.join(rel), None, 0);
                     row = row.on_click(click);
-                    let tip = rel.clone();
-                    let th_tip = th.clone();
-                    row = row.tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th_tip.clone(), cx));
+                    let (key, t) = (rel.clone(), app_t.clone());
+                    row = row.on_mouse_down(gpui::MouseButton::Right, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let _ = t.update(cx, |a, cx| a.open_tree_menu(key.clone(), false, false, ev.position, cx));
+                    });
+                    if !menu_open {
+                        let tip = rel.clone();
+                        let th_tip = th.clone();
+                        row = row.tooltip(move |_, cx| crate::app::tooltip_any(tip.clone(), th_tip.clone(), cx));
+                    }
                 }
                 items.push(row);
             }
