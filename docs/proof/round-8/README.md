@@ -66,5 +66,14 @@ Also:
 
 ## Speed
 
-`perf-ab.sh` against main, 5 interleaved runs a side:
-[`perf-ab.md`](perf-ab.md).
+`perf-ab.sh` against main, 5 interleaved runs a side.
+
+The first full run ([`perf-ab-full.md`](perf-ab-full.md)) flagged one
+benchmark: `doc.undo_redo_25_groups.big`, 72 → 76 µs (+5.4%). That bench
+types no brackets, so the cost was the new bookkeeping in `splice`, run on
+every edit even with no auto-inserted closer pending (a char count and an
+empty `retain`, ~4 ns per splice). `splice` now skips it when there are none.
+The in-process benchmarks rerun after that
+([`perf-ab.md`](perf-ab.md)): 0 improved, 0 regressed, 29 unchanged
+(`undo_redo` 75 → 71 µs). The GUI metrics in the full run were all
+unchanged (`app.key_latency.huge` 63.2 → 61.7 ms).

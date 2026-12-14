@@ -36,7 +36,12 @@ tab in every group. New smoke step: a new tab gets `print(len([x]))`, is
 saved as `notes/hello.py`, and the file must hold exactly that text, with
 no `untitled` file. It fails on main and passes now (14/14).
 
-**Results.** PERF_PLACEHOLDER
+**Results.** Smoke 14/14. `perf-ab.sh` against main flagged
+`doc.undo_redo_25_groups.big` +5.4% (72 → 76 µs): the closer bookkeeping
+ran in `splice` on every edit even with nothing pending. Skipping it then
+made the in-process rerun 0 improved, 0 regressed, 29 unchanged; the GUI
+metrics were unchanged in the full run
+([`proof/round-8/`](proof/round-8/)).
 
 ## Round 7: the find bar keeps its keys; smoke checks check results
 
