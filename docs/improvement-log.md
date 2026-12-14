@@ -32,7 +32,8 @@ minimap window and click-to-scroll maths. The smoke step now presses `v`
 in the freshly opened diff, and the file must be marked viewed. It fails
 on main (`v` is typed into the file) and passes now (14/14).
 
-**Results.** Perf A/B against main pending; table to follow in `proof/diff-view/perf-ab.md`.
+**Results.** Perf A/B against main: 0 improved, 0 regressed, 39 unchanged; the
+minimap keystroke frame is 2.25 → 2.29 ms, within noise. Smoke 14/14.
 
 ## Round 8: new tabs get a name when saved; brackets type cleanly
 
