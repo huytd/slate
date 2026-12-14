@@ -1,0 +1,796 @@
+{
+ "meta": {
+  "label": "r8",
+  "kind": "ab",
+  "base": "d7f1cfaefe827052dd69740cfd36e471bb041a74",
+  "head": "2e621ae9b0e44c7bd63bc9d4e8bea54770f91b2d",
+  "dirty": false,
+  "date": "2026-12-14T03:08:15+00:00",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cores": 4
+ },
+ "base": {
+  "doc.huge.lines": {
+   "unit": "count",
+   "runs": [
+    124331,
+    124331,
+    124331,
+    124331,
+    124331
+   ]
+  },
+  "doc.open.huge": {
+   "unit": "ms",
+   "runs": [
+    14.4439,
+    11.1274,
+    10.7007,
+    11.1112,
+    11.5214
+   ]
+  },
+  "doc.keystroke_frame.big": {
+   "unit": "ms",
+   "runs": [
+    1.1239,
+    1.1417,
+    1.1588,
+    1.1646,
+    1.1536
+   ]
+  },
+  "doc.keystroke_frame.huge": {
+   "unit": "ms",
+   "runs": [
+    2.1831,
+    2.3866,
+    2.1577,
+    2.1692,
+    2.2109
+   ]
+  },
+  "doc.keystroke_frame_minimap.huge": {
+   "unit": "ms",
+   "runs": [
+    2.3109,
+    2.1835,
+    2.2135,
+    2.1886,
+    2.2496
+   ]
+  },
+  "doc.find_all.huge": {
+   "unit": "ms",
+   "runs": [
+    3.425,
+    3.1974,
+    3.2006,
+    3.218,
+    3.2969
+   ]
+  },
+  "doc.find_all_case.huge": {
+   "unit": "ms",
+   "runs": [
+    2.9693,
+    3.0315,
+    3.0723,
+    2.9946,
+    4.1296
+   ]
+  },
+  "doc.find_all_rare.huge": {
+   "unit": "ms",
+   "runs": [
+    2.8897,
+    3.0288,
+    2.8482,
+    2.9338,
+    2.9573
+   ]
+  },
+  "doc.symbols_rescan.huge": {
+   "unit": "ms",
+   "runs": [
+    0.5024,
+    0.5158,
+    0.5067,
+    0.4932,
+    0.5486
+   ]
+  },
+  "doc.bracket_depths.huge": {
+   "unit": "ms",
+   "runs": [
+    79.2782,
+    71.0859,
+    71.7139,
+    68.4402,
+    75.5612
+   ]
+  },
+  "doc.longest_line.huge": {
+   "unit": "ms",
+   "runs": [
+    0.0306,
+    0.0309,
+    0.0306,
+    0.0305,
+    0.0309
+   ]
+  },
+  "doc.dirty_check.huge": {
+   "unit": "ms",
+   "runs": [
+    0.0019,
+    0.0019,
+    0.0019,
+    0.0018,
+    0.0019
+   ]
+  },
+  "editor.ime_per_key.huge": {
+   "unit": "ms",
+   "runs": [
+    0.0019,
+    0.0019,
+    0.002,
+    0.002,
+    0.0019
+   ]
+  },
+  "doc.undo_redo_25_groups.big": {
+   "unit": "ms",
+   "runs": [
+    0.0724,
+    0.0721,
+    0.071,
+    0.0712,
+    0.0734
+   ]
+  },
+  "syntax.load_set": {
+   "unit": "ms",
+   "runs": [
+    1.7067,
+    1.5869,
+    1.753,
+    1.7137,
+    1.6392
+   ]
+  },
+  "syntax.jump_to_end_cold.big": {
+   "unit": "ms",
+   "runs": [
+    9.96,
+    10.2494,
+    10.3037,
+    10.6503,
+    10.143
+   ]
+  },
+  "syntax.highlight_all.big": {
+   "unit": "ms",
+   "runs": [
+    504.4401,
+    494.1262,
+    460.6563,
+    492.4424,
+    516.5118
+   ]
+  },
+  "syntax.repaint_after_edit.big": {
+   "unit": "ms",
+   "runs": [
+    8.8556,
+    8.5464,
+    8.7328,
+    8.7293,
+    8.5227
+   ]
+  },
+  "syntax.settle_after_key.huge": {
+   "unit": "ms",
+   "runs": [
+    4.8203,
+    5.0671,
+    4.6675,
+    5.8629,
+    4.792
+   ]
+  },
+  "syntax.settle_lines_after_key.huge": {
+   "unit": "lines",
+   "runs": [
+    64.0,
+    64.0,
+    64.0,
+    64.0,
+    64.0
+   ]
+  },
+  "corpus.files": {
+   "unit": "count",
+   "runs": [
+    1860,
+    1860,
+    1860,
+    1860,
+    1860
+   ]
+  },
+  "files.list": {
+   "unit": "ms",
+   "runs": [
+    12.2586,
+    10.8757,
+    10.5684,
+    10.2882,
+    10.5237
+   ]
+  },
+  "corpus.symbols": {
+   "unit": "count",
+   "runs": [
+    40126,
+    40126,
+    40126,
+    40126,
+    40126
+   ]
+  },
+  "symbols.index_workspace": {
+   "unit": "ms",
+   "runs": [
+    298.003,
+    307.1958,
+    299.8227,
+    290.9651,
+    314.0681
+   ]
+  },
+  "symbols.definitions_x8": {
+   "unit": "ms",
+   "runs": [
+    1.0478,
+    1.0181,
+    1.0881,
+    1.0715,
+    1.2024
+   ]
+  },
+  "palette.fuzzy_files_typing": {
+   "unit": "ms",
+   "runs": [
+    0.6263,
+    0.6217,
+    0.6458,
+    0.6225,
+    0.6476
+   ]
+  },
+  "palette.fuzzy_symbols_typing": {
+   "unit": "ms",
+   "runs": [
+    18.2883,
+    18.2507,
+    21.8006,
+    18.3519,
+    18.8671
+   ]
+  },
+  "search.window.hits": {
+   "unit": "count",
+   "runs": [
+    25072,
+    25072,
+    25072,
+    25072,
+    25072
+   ]
+  },
+  "search.project_common_word": {
+   "unit": "ms",
+   "runs": [
+    76.4931,
+    76.7661,
+    79.7288,
+    74.127,
+    82.1437
+   ]
+  },
+  "app.startup_to_window": {
+   "unit": "ms",
+   "runs": [
+    150.0,
+    188.0,
+    192.0,
+    143.0,
+    183.0
+   ]
+  },
+  "app.rss_after_open": {
+   "unit": "MB",
+   "runs": [
+    167.1,
+    167.8,
+    167.8,
+    167.3,
+    167.4
+   ]
+  },
+  "app.idle_cpu": {
+   "unit": "pct",
+   "runs": [
+    0.8,
+    0.6,
+    0.6,
+    0.8,
+    0.8
+   ]
+  },
+  "app.idle_renders": {
+   "unit": "renders",
+   "runs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "app.idle_frames.editor": {
+   "unit": "frames",
+   "runs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "app.key_latency.small": {
+   "unit": "ms",
+   "runs": [
+    32.34,
+    27.75,
+    32.79,
+    34.35,
+    32.17
+   ]
+  },
+  "app.key_latency.huge": {
+   "unit": "ms",
+   "runs": [
+    47.73,
+    48.43,
+    63.2,
+    64.92,
+    67.56
+   ]
+  },
+  "app.find_latency.huge": {
+   "unit": "ms",
+   "runs": [
+    51.98,
+    57.73,
+    60.94,
+    52.22,
+    57.22
+   ]
+  },
+  "app.settle_frames.big": {
+   "unit": "frames",
+   "runs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "app.settle_cpu.big": {
+   "unit": "pct",
+   "runs": [
+    0.8,
+    0.8,
+    0.8,
+    0.6,
+    1.0
+   ]
+  }
+ },
+ "new": {
+  "doc.huge.lines": {
+   "unit": "count",
+   "runs": [
+    124331,
+    124331,
+    124331,
+    124331,
+    124331
+   ]
+  },
+  "doc.open.huge": {
+   "unit": "ms",
+   "runs": [
+    11.5909,
+    11.2402,
+    10.7118,
+    10.3703,
+    11.8378
+   ]
+  },
+  "doc.keystroke_frame.big": {
+   "unit": "ms",
+   "runs": [
+    1.2101,
+    1.1354,
+    1.16,
+    1.1355,
+    1.131
+   ]
+  },
+  "doc.keystroke_frame.huge": {
+   "unit": "ms",
+   "runs": [
+    2.19,
+    2.1376,
+    2.3238,
+    2.1949,
+    2.1528
+   ]
+  },
+  "doc.keystroke_frame_minimap.huge": {
+   "unit": "ms",
+   "runs": [
+    2.2949,
+    2.1666,
+    2.274,
+    2.2716,
+    2.1721
+   ]
+  },
+  "doc.find_all.huge": {
+   "unit": "ms",
+   "runs": [
+    3.4269,
+    3.6382,
+    3.4639,
+    3.3408,
+    3.282
+   ]
+  },
+  "doc.find_all_case.huge": {
+   "unit": "ms",
+   "runs": [
+    3.1094,
+    3.173,
+    3.0702,
+    3.1126,
+    3.1263
+   ]
+  },
+  "doc.find_all_rare.huge": {
+   "unit": "ms",
+   "runs": [
+    2.8531,
+    3.0017,
+    2.8977,
+    2.899,
+    2.8433
+   ]
+  },
+  "doc.symbols_rescan.huge": {
+   "unit": "ms",
+   "runs": [
+    0.4972,
+    0.5377,
+    0.5093,
+    0.5578,
+    0.5222
+   ]
+  },
+  "doc.bracket_depths.huge": {
+   "unit": "ms",
+   "runs": [
+    68.524,
+    73.5066,
+    70.1064,
+    67.7244,
+    68.1836
+   ]
+  },
+  "doc.longest_line.huge": {
+   "unit": "ms",
+   "runs": [
+    0.0307,
+    0.0308,
+    0.0308,
+    0.0309,
+    0.0304
+   ]
+  },
+  "doc.dirty_check.huge": {
+   "unit": "ms",
+   "runs": [
+    0.0019,
+    0.0018,
+    0.0019,
+    0.002,
+    0.0018
+   ]
+  },
+  "editor.ime_per_key.huge": {
+   "unit": "ms",
+   "runs": [
+    0.0019,
+    0.0019,
+    0.002,
+    0.0021,
+    0.0019
+   ]
+  },
+  "doc.undo_redo_25_groups.big": {
+   "unit": "ms",
+   "runs": [
+    0.076,
+    0.076,
+    0.1562,
+    0.0748,
+    0.0807
+   ]
+  },
+  "syntax.load_set": {
+   "unit": "ms",
+   "runs": [
+    1.5737,
+    1.5766,
+    1.6227,
+    2.7914,
+    1.6135
+   ]
+  },
+  "syntax.jump_to_end_cold.big": {
+   "unit": "ms",
+   "runs": [
+    9.8966,
+    10.5183,
+    10.2385,
+    10.4396,
+    9.8751
+   ]
+  },
+  "syntax.highlight_all.big": {
+   "unit": "ms",
+   "runs": [
+    479.154,
+    458.0654,
+    479.3904,
+    471.1692,
+    468.0114
+   ]
+  },
+  "syntax.repaint_after_edit.big": {
+   "unit": "ms",
+   "runs": [
+    8.4545,
+    8.4993,
+    8.5271,
+    8.4009,
+    8.4092
+   ]
+  },
+  "syntax.settle_after_key.huge": {
+   "unit": "ms",
+   "runs": [
+    4.7611,
+    4.8065,
+    5.0202,
+    4.8001,
+    4.7215
+   ]
+  },
+  "syntax.settle_lines_after_key.huge": {
+   "unit": "lines",
+   "runs": [
+    64.0,
+    64.0,
+    64.0,
+    64.0,
+    64.0
+   ]
+  },
+  "corpus.files": {
+   "unit": "count",
+   "runs": [
+    1860,
+    1860,
+    1860,
+    1860,
+    1860
+   ]
+  },
+  "files.list": {
+   "unit": "ms",
+   "runs": [
+    10.7479,
+    10.5059,
+    13.1784,
+    10.4197,
+    10.3227
+   ]
+  },
+  "corpus.symbols": {
+   "unit": "count",
+   "runs": [
+    40126,
+    40126,
+    40126,
+    40126,
+    40126
+   ]
+  },
+  "symbols.index_workspace": {
+   "unit": "ms",
+   "runs": [
+    322.9081,
+    277.3383,
+    340.4436,
+    324.3728,
+    293.059
+   ]
+  },
+  "symbols.definitions_x8": {
+   "unit": "ms",
+   "runs": [
+    1.027,
+    1.0155,
+    1.0673,
+    1.0365,
+    1.0445
+   ]
+  },
+  "palette.fuzzy_files_typing": {
+   "unit": "ms",
+   "runs": [
+    0.6083,
+    0.6053,
+    0.6104,
+    0.6283,
+    0.6055
+   ]
+  },
+  "palette.fuzzy_symbols_typing": {
+   "unit": "ms",
+   "runs": [
+    18.4623,
+    18.5825,
+    20.2186,
+    20.5559,
+    18.7436
+   ]
+  },
+  "search.window.hits": {
+   "unit": "count",
+   "runs": [
+    25072,
+    25072,
+    25072,
+    25072,
+    25072
+   ]
+  },
+  "search.project_common_word": {
+   "unit": "ms",
+   "runs": [
+    78.0556,
+    72.8231,
+    77.9191,
+    78.5423,
+    75.2453
+   ]
+  },
+  "app.startup_to_window": {
+   "unit": "ms",
+   "runs": [
+    157.0,
+    144.0,
+    149.0,
+    162.0,
+    179.0
+   ]
+  },
+  "app.rss_after_open": {
+   "unit": "MB",
+   "runs": [
+    162.9,
+    162.8,
+    167.5,
+    167.3,
+    167.2
+   ]
+  },
+  "app.idle_cpu": {
+   "unit": "pct",
+   "runs": [
+    0.8,
+    0.6,
+    0.8,
+    0.8,
+    1.0
+   ]
+  },
+  "app.idle_renders": {
+   "unit": "renders",
+   "runs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "app.idle_frames.editor": {
+   "unit": "frames",
+   "runs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "app.key_latency.small": {
+   "unit": "ms",
+   "runs": [
+    33.93,
+    29.91,
+    32.53,
+    35.64,
+    33.18
+   ]
+  },
+  "app.key_latency.huge": {
+   "unit": "ms",
+   "runs": [
+    59.12,
+    61.72,
+    37.65,
+    66.39,
+    78.06
+   ]
+  },
+  "app.find_latency.huge": {
+   "unit": "ms",
+   "runs": [
+    52.23,
+    63.76,
+    63.25,
+    66.06,
+    51.53
+   ]
+  },
+  "app.settle_frames.big": {
+   "unit": "frames",
+   "runs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "app.settle_cpu.big": {
+   "unit": "pct",
+   "runs": [
+    1.0,
+    0.6,
+    0.8,
+    0.8,
+    0.6
+   ]
+  }
+ }
+}

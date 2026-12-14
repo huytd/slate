@@ -354,6 +354,21 @@ impl Node {
         }
     }
     /// Remove a tab; collapse empty leaves. Returns true if found.
+    /// Replace `old` with `new` wherever it is open (a buffer was renamed).
+    fn retarget_tab(&mut self, old: &Tab, new: Tab) {
+        match &mut self.kind {
+            NodeKind::Leaf { tabs, .. } => {
+                for t in tabs.iter_mut().filter(|t| *t == old) {
+                    *t = new.clone();
+                }
+            }
+            NodeKind::Split { a, b, .. } => {
+                a.retarget_tab(old, new.clone());
+                b.retarget_tab(old, new);
+            }
+        }
+    }
+
     fn remove_tab(&mut self, tab: &Tab) -> bool {
         match &mut self.kind {
             NodeKind::Leaf { tabs, active } => {
@@ -1457,8 +1472,15 @@ impl AppView {
         cx.notify();
     }
 
-    fn save(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(entity) = self.docs.get(path).cloned() else { return };
+    /// Saves the buffer at `path`; true if it was written. A tab that was
+    /// never saved (Cmd+T) has no name yet: this asks for one instead.
+    fn save(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(entity) = self.docs.get(path).cloned() else { return false };
+        if is_untitled_path(path) && !path.exists() {
+            self.palette.show_save_as(path.to_path_buf(), self.root.clone(), cx);
+            cx.notify();
+            return false;
+        }
         let result = entity.update(cx, |v, cx| {
             let r = v.doc.save();
             cx.notify();
@@ -1479,8 +1501,43 @@ impl AppView {
                     self.tree.set_files(self.files.clone());
                 }
             }
-            Err(e) => self.set_status(format!("Save failed: {e}")),
+            Err(e) => {
+                self.set_status(format!("Save failed: {e}"));
+                cx.notify();
+                return false;
+            }
         }
+        cx.notify();
+        true
+    }
+
+    /// Give the never-saved buffer at `old` the name `new` and write it: the
+    /// tab, its history entries and the buffer itself (whose language now
+    /// follows the new extension) move to the new path.
+    fn save_untitled_as(&mut self, old: &Path, new: PathBuf, cx: &mut Context<Self>) {
+        let Some(entity) = self.docs.remove(old) else { return };
+        let rel = new.strip_prefix(&self.root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        entity.update(cx, |v, cx| {
+            v.doc.rename(new.clone(), rel);
+            cx.notify();
+        });
+        self.docs.insert(new.clone(), entity);
+        self.layout.retarget_tab(&Tab::Editor(old.to_path_buf()), Tab::Editor(new.clone()));
+        for loc in self.back.iter_mut().chain(self.fwd.iter_mut()) {
+            if loc.path == old {
+                loc.path = new.clone();
+            }
+        }
+        for p in [&mut self.active_doc, &mut self.focus_editor] {
+            if p.as_deref() == Some(old) {
+                *p = Some(new.clone());
+            }
+        }
+        if matches!(&self.last_focused, Some(LastFocus::Editor(p)) if p == old) {
+            self.last_focused = Some(LastFocus::Editor(new.clone()));
+        }
+        self.save(&new, cx);
+        self.focus_editor = Some(new);
         cx.notify();
     }
 
@@ -1491,7 +1548,8 @@ impl AppView {
             .filter(|(_, e)| e.read(cx).doc.dirty())
             .map(|(p, _)| p.clone())
             .collect();
-        for p in dirty {
+        // Never-saved tabs need a name each; Save All leaves them to Save.
+        for p in dirty.into_iter().filter(|p| !(is_untitled_path(p) && !p.exists())) {
             self.save(&p, cx);
         }
     }
@@ -1867,8 +1925,13 @@ impl AppView {
 
     pub fn palette_choose_selected(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.palette.chosen() else { return };
+        if matches!(target, Target::SaveAs(_, None)) {
+            return; // the name typed is not usable yet: the prompt says why
+        }
         self.palette.close();
         match target {
+            Target::SaveAs(doc, Some(to)) => self.save_untitled_as(&doc, to, cx),
+            Target::SaveAs(_, None) => {}
             Target::File(f) => self.open(&self.root.join(f), None, 0, true, cx),
             Target::FileLine(f, l) => self.open(&self.root.join(f), Some(l), 0, true, cx),
             Target::Sym(s) => self.open(&self.root.join(&*s.path), Some(s.line as usize), s.col as usize, true, cx),
@@ -4174,8 +4237,9 @@ impl AppView {
     fn dialog_act(&mut self, act: DialogAct, cx: &mut Context<Self>) -> bool {
         match act {
             DialogAct::CloseSave => {
-                if let Some(p) = self.confirm_close.take() {
-                    self.save(&p, cx);
+                if let Some(p) = self.confirm_close.take()
+                    && self.save(&p, cx)
+                {
                     let t = Tab::Editor(p);
                     self.layout.remove_tab(&t);
                     self.forget_tab(&t);
@@ -5143,6 +5207,21 @@ mod tests {
         let pred = gpui::KeyBindingContextPredicate::parse(ctx).unwrap();
         let stack: Vec<gpui::KeyContext> = stack.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
         pred.depth_of(&stack).is_some()
+    }
+
+    #[test]
+    fn renaming_a_buffer_moves_its_tab_in_every_group() {
+        let (old, new) = (Tab::Editor("/ws/untitled".into()), Tab::Editor("/ws/a.py".into()));
+        let other = Tab::Editor("/ws/b.py".into());
+        let leaf = |id, tabs: Vec<Tab>| Node { id, kind: NodeKind::Leaf { tabs, active: 0 } };
+        let mut layout = Node {
+            id: 0,
+            kind: NodeKind::Split { dir: Dir::Row, ratio: 0.5, a: Box::new(leaf(1, vec![other.clone(), old.clone()])), b: Box::new(leaf(2, vec![old.clone()])) },
+        };
+        layout.retarget_tab(&old, new.clone());
+        let mut tabs = vec![];
+        layout.collect_tabs(&mut tabs);
+        assert_eq!(tabs, [(1, other), (1, new.clone()), (2, new)]);
     }
 
     #[test]

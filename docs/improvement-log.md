@@ -4,6 +4,45 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## Round 8: new tabs get a name when saved; brackets type cleanly
+
+Proof: [`proof/round-8/`](proof/round-8/).
+
+**Problem.** A navigation audit (F12 and back/forward, symbol in file,
+Ctrl+1…9, zoom, sidebar and panel toggles, a palette command, a new tab),
+each checked by a marker saved to disk, passed everywhere except the new
+tab. Ctrl+S on a Ctrl+T tab wrote a file literally named `untitled` in the
+workspace root. The text typed into it also showed a typing bug: a closing
+bracket stepped over the auto-inserted one only if it came right after the
+opener, so `foo(x)` became `foo(x))` and `{name}` became `{name}}`. That is
+most function calls typed, in every file.
+
+**Change.**
+- Saving a never-saved tab asks for a path relative to the workspace (a
+  palette mode). Names that exist, are empty, end in `/` or leave the
+  workspace are refused with a reason. Enter moves the buffer, its tab and
+  its history entries to the new path, then writes it, creating folders.
+  Its highlighting and symbols follow the new extension (`Doc::rename`).
+- Save All skips unnamed tabs. The close dialog's Save closes the tab only
+  once the save succeeded.
+- `Doc` keeps the positions of the closers it auto-inserted and shifts them
+  in `splice`, the one place text changes. Typing a closer right before one
+  of them steps over it.
+
+**Tests.** Bracket typing (six nested and mixed cases, plus closers that
+must not be stepped over), undo dropping auto-inserted closers, the Save As
+name rules, renaming a buffer (symbols and save path follow), retargeting a
+tab in every group. New smoke step: a new tab gets `print(len([x]))`, is
+saved as `notes/hello.py`, and the file must hold exactly that text, with
+no `untitled` file. It fails on main and passes now (14/14).
+
+**Results.** Smoke 14/14. `perf-ab.sh` against main flagged
+`doc.undo_redo_25_groups.big` +5.4% (72 → 76 µs): the closer bookkeeping
+ran in `splice` on every edit even with nothing pending. Skipping it then
+made the in-process rerun 0 improved, 0 regressed, 29 unchanged; the GUI
+metrics were unchanged in the full run
+([`proof/round-8/`](proof/round-8/)).
+
 ## Round 7: the find bar keeps its keys; smoke checks check results
 
 Proof: [`proof/round-7/`](proof/round-7/).
