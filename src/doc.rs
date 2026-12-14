@@ -372,15 +372,17 @@ impl Doc {
     /// The only place the text changes: replace `remove` chars at `at` with
     /// `insert`, then bring the per-line caches up to date for just those lines.
     fn splice(&mut self, at: usize, remove: usize, insert: &str) {
-        let n = insert.chars().count();
-        self.auto_closers.retain_mut(|p| {
-            if *p >= at + remove {
-                *p = *p - remove + n;
-                true
-            } else {
-                *p < at
-            }
-        });
+        if !self.auto_closers.is_empty() {
+            let n = insert.chars().count();
+            self.auto_closers.retain_mut(|p| {
+                if *p >= at + remove {
+                    *p = *p - remove + n;
+                    true
+                } else {
+                    *p < at
+                }
+            });
+        }
         let line = self.rope.char_to_line(at);
         if !self.lines.ready && self.hl.is_unused() {
             // Nothing cached yet: the next query rebuilds from scratch anyway.
