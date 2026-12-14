@@ -4,6 +4,32 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## UI round 5: the file tree's right-click menu
+
+Proof: [`proof/ui-5/`](proof/ui-5/).
+
+**Audit.**
+- Right-clicking in the file tree did nothing: no open to the side, no
+  terminal in a folder, no copy path.
+- List menus padded shortcuts into labels.
+- Tree-row and gear tooltips covered open menus.
+
+**Change.**
+- Tree menu for files: Open, Open to the Side, Open Folder in Terminal,
+  Copy Path, Copy Relative Path.
+- Tree menu for folders: Expand/Collapse, Open in Terminal, Copy Path, Copy
+  Relative Path.
+- Open to the Side always splits, even when the file isn't open yet.
+- `new_terminal_in(dir)`.
+- List menus get the shortcut column, and menus are 20 px wider.
+- No tree or gear tooltips while a menu is open.
+
+**Tests.** One unit test (menu items and actions). A new smoke step opens a
+terminal from a folder's menu and checks the shell's cwd: it fails on round 4
+and passes now. Smoke 20/20.
+
+**Results.** 0 improved, 0 regressed, 39 unchanged. This round only adds menu code that runs on a right-click; the largest swings (typing latency in the huge file +10.9 %, opening it −12.7 %) go both ways and are within run-to-run noise.
+
 ## UI round 4: context menus
 
 Proof: [`proof/ui-4/`](proof/ui-4/).
