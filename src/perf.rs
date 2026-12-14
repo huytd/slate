@@ -275,24 +275,6 @@ fn perf_doc() {
         crate::editor::utf16_to_char(&doc.rope, u)
     });
 
-    // Scrollbar change markers for a file the branch added (every line
-    // marked): per painted frame with the markers unchanged, and when they
-    // were just replaced (after a save re-diffs the file).
-    {
-        use crate::editor::{Marker, ScrollbarMarks};
-        let n = doc.rope.len_lines();
-        let marks = std::sync::Arc::new((0..n).map(|l| (l, Marker::Added)).collect::<std::collections::HashMap<_, _>>());
-        let mut sb = ScrollbarMarks::default();
-        bench("editor.scrollbar_marks_frame.huge", 20, || sb.runs(&marks, n, 900.0).len());
-        // Two equal maps behind different Arcs, alternated: always "new" markers.
-        let alt = [marks.clone(), std::sync::Arc::new((*marks).clone())];
-        let mut i = 0;
-        bench("editor.scrollbar_marks_rebuild.huge", 10, || {
-            i ^= 1;
-            sb.runs(&alt[i], n, 900.0).len()
-        });
-    }
-
     // Undo/redo a burst of typing.
     let mut doc = Doc::open(&big, "window.rs".into());
     doc.goto(100, 0);
