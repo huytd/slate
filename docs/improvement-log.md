@@ -4,6 +4,36 @@ One entry per round of the loop in [IMPROVING.md](IMPROVING.md), newest
 first, then the backlog. Numbers come from `scripts/dev/perf.sh` on the
 machine named in each entry. Compare entries from the same machine only.
 
+## UI round 1: the keyboard goes where you're looking
+
+Proof: [`proof/ui-1/`](proof/ui-1/).
+
+**Audit.** A screenshot tour of every panel and picker (the start of five
+UI/UX rounds) turned up three focus bugs with one cause:
+- Dismissing a picker with Escape, then pressing Ctrl+F, typed the query
+  into the file.
+- Keys typed right after Ctrl+W were lost.
+- Hiding the terminal (Ctrl+J) switched the editor area from Search
+  Results to a file tab behind it.
+
+**Cause.** When the focused element went away, `render` queued a focus
+request. Nothing asked for another render, so the request waited for the
+next one, often the next key. It dropped keys until then, and stole focus
+from a find bar that key had opened.
+
+**Change.**
+- `focus_now` focuses in the same frame. The retry request it leaves keeps
+  the focus from before, so focusing something else in between cancels it.
+- `Node::focus_target` picks the tab that gets focus: the one that had it if
+  it is showing, else what its group shows (never a hidden tab), else the
+  first group's. Hiding the panel uses it too.
+
+**Tests.** Unit `focus_returns_to_what_is_showing`. Two new smoke steps
+("picker dismissed → find", "close tab → keys reach the next tab") fail on
+main and pass now. Smoke 16/16.
+
+**Results.** PERF_SUMMARY
+
 ## Requested: diff view by default; minimaps show changes
 
 Proof: [`proof/diff-view/`](proof/diff-view/).
@@ -388,4 +418,6 @@ Candidates found while working. Pick from here, and add to it.
 | B3 | perf | Fuzzy symbol picker (⌘⇧R) re-scores the full symbol list on every keystroke (~40k symbols in the corpus), even when the new query extends the previous one. | `palette.fuzzy_symbols_typing` |
 | B5 | dx | No logger was installed, so GPUI's `detach_and_log_err` swallowed errors silently (this hid the Linux "no window" bug). Fixed in round 0 with env_logger; consider a log file for GUI launches. | round 0 |
 | B7 | perf | Scrollbar marker runs are recomputed every frame (~3.7 ms for 124k markers); cache them by the marks' `Arc` and the scrollbar height. | frame trace `rest` phase in the huge untracked file |
+| U-a | ui | With more tabs than fit, the active tab can sit past the right edge, hidden behind the overflow `…`: opening a file shows its content but not its tab. | UI audit, `20-many-tabs` |
+| U-b | ui | Find-in-files results show each line without its indentation or syntax colours, so code structure is hard to read. | UI audit, `11-find-in-files` |
 | B8 | perf | After jumping deep into a huge file, highlighting stays approximate until background work reaches it from the top (estimated ~45 s for line 60k at one 64-line chunk per frame); checkpoint work could start near the viewport instead of from the top. | `HlCache::get` approximate path |
