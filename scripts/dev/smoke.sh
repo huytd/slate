@@ -154,6 +154,18 @@ typ "#FIF"; key ctrl+s; settle
 check "find in files" 07-find-in-files.png "1 hit; clicking it lands on 'def merge_setting'" \
   bash -c "grep -q '#FIF.*merge_setting\|merge_setting.*#FIF' '$FX/requests/sessions.py'"
 
+# 6b. Results come in path order (ripgrep's own order changes from run to run):
+# for resolve_redirects, requests/models.py comes before requests/sessions.py,
+# so the third row is its match on line 772.
+key ctrl+shift+f; settle; key ctrl+a; typ "resolve_redirects"; settle 2
+shot "$OUT/07b-results-order.png"
+xdotool mousemove 400 220 click 1; settle 1.5
+typ "#ORDER"; key ctrl+s; settle
+check "find in files: results in path order" 07b-results-order.png "first file is models.py; its match row opens line 772" \
+  bash -c "sed -n 772p '$FX/requests/models.py' | grep -q '#ORDER'"
+# Undo it: models.py must not show up in the changes panel (step 8 clicks by position).
+key ctrl+z; key ctrl+s; settle
+
 # 7. Terminal (Ctrl+`)
 key ctrl+grave; settle 2.5
 typ "echo smoke-ok > terminal-ok.txt"; key Return; settle 1.5

@@ -3059,7 +3059,7 @@ impl AppView {
                     .into_any_element(),
             },
             Tab::Review => self.review_pane(window, cx),
-            Tab::SearchResults => self.search.element(&th, &cx.entity(), cx),
+            Tab::SearchResults => self.search.element(&th, &self.syntax.clone(), &cx.entity(), cx),
             Tab::Welcome => self.welcome_element(window, cx),
         }
     }

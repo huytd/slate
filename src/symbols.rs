@@ -678,6 +678,9 @@ fn expand_context(root: &Path, hits: Vec<Hit>) -> Vec<Hit> {
             }
         }
     }
+    // ripgrep searches files in parallel, so they arrive in a different order
+    // each time; show them sorted by path, so results don't move around.
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = vec![];
     for (path, mut mhs) in files {
         mhs.sort_by_key(|h| h.line);
@@ -720,6 +723,16 @@ fn expand_context(root: &Path, hits: Vec<Hit>) -> Vec<Hit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_come_in_path_order() {
+        let hit = |p: &str, line: u32| Hit { path: p.into(), line, col: 0, text: format!("{p}:{line}"), spans: vec![(0, 1)], block: 0 };
+        // As ripgrep might send them: files interleaved, lines out of order.
+        let hits = vec![hit("src/b.rs", 9), hit("README.md", 1), hit("src/a.rs", 4), hit("src/b.rs", 2)];
+        let out = expand_context(Path::new("/nonexistent"), hits);
+        let got: Vec<String> = out.iter().map(|h| format!("{}:{}", h.path, h.line)).collect();
+        assert_eq!(got, ["README.md:1", "src/a.rs:4", "src/b.rs:2", "src/b.rs:9"]);
+    }
 
     fn names(path: &str, src: &str) -> Vec<(String, Kind)> {
         scan_text(path, src.lines().map(str::to_string)).into_iter().map(|s| (s.name.to_string(), s.kind)).collect()

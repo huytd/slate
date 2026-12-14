@@ -1,13 +1,15 @@
 //! Sidebar views: file tree, outline (symbols of the active file), project search.
 //! 22 px rows, twisties, Lucide file icons, git decorations.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use gpui::{
-    AnyElement, App as GpuiApp, Context, Div, Entity, IntoElement, ScrollStrategy, SharedString,
+    AnyElement, App as GpuiApp, Context, Div, Entity, Hsla, IntoElement, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
@@ -350,6 +352,17 @@ pub struct Search {
     collapsed: HashSet<Arc<str>>,
     edited_at: Option<std::time::Instant>,
     pub scroll: UniformListScrollHandle,
+    /// How each result block looks (dedent, syntax colours), by the index of
+    /// its first line in `results`. Filled for blocks as they scroll into
+    /// view; emptied when the results change.
+    looks: Rc<RefCell<HashMap<usize, Rc<BlockLook>>>>,
+}
+
+/// A result block's display: the indent its lines share (left out) and
+/// their syntax colours.
+struct BlockLook {
+    dedent: usize,
+    toks: Vec<crate::syntax::LineToks>,
 }
 
 impl Search {
@@ -375,6 +388,7 @@ impl Search {
             collapsed: HashSet::new(),
             edited_at: None,
             scroll: UniformListScrollHandle::new(),
+            looks: Rc::default(),
         }
     }
 
@@ -447,6 +461,7 @@ impl Search {
         let q = self.query_owned.clone();
         if q.is_empty() {
             self.results.clear();
+            self.looks.borrow_mut().clear();
             self.running = None;
             return;
         }
@@ -474,6 +489,7 @@ impl Search {
             match r {
                 Ok((hits, trunc)) => {
                     self.results = hits;
+                    self.looks.borrow_mut().clear();
                     self.truncated = trunc;
                     self.error = None;
                 }
@@ -492,7 +508,7 @@ impl Search {
         changed
     }
 
-    pub fn element(&mut self, th: &Theme, app: &Entity<AppView>, cx: &GpuiApp) -> AnyElement {
+    pub fn element(&mut self, th: &Theme, syntax: &Arc<crate::syntax::Syntax>, app: &Entity<AppView>, cx: &GpuiApp) -> AnyElement {
         // keep query_owned in sync with the input entity
         let q = self.query(cx);
         if q != self.query_owned {
@@ -524,6 +540,8 @@ impl Search {
         let root = self.root.clone();
         let th_after = th.clone();
         let mono = crate::icons::mono_family();
+        let looks = self.looks.clone();
+        let syntax = syntax.clone();
         let list = uniform_list("search-results", rows.len(), move |range, _w, _cx| {
             let mut items = vec![];
             let start = range.start;
@@ -575,24 +593,30 @@ impl Search {
                     }
                     items.push(row);
                 } else {
-                    let text = h.text.trim_start().to_string();
-                    let lead = h.text.chars().count() - text.chars().count();
-                    let chars: Vec<char> = text.chars().collect();
-                    let mut segs: Vec<(String, bool)> = vec![];
-                    let mut pos = 0usize;
-                    for &(a, b) in &h.spans {
-                        let (a, b) = (a.saturating_sub(lead).min(chars.len()), b.saturating_sub(lead).min(chars.len()));
-                        if a > pos {
-                            segs.push((chars[pos..a].iter().collect(), false));
-                        }
-                        if b > a.max(pos) {
-                            segs.push((chars[a.max(pos)..b].iter().collect(), true));
-                            pos = b;
-                        }
+                    // The block this line is in: its shared indent is left out
+                    // and its lines are highlighted together (once).
+                    let same = |j: usize| results[j].path == h.path && results[j].block == h.block;
+                    let mut b0 = i;
+                    while b0 > 0 && same(b0 - 1) {
+                        b0 -= 1;
                     }
-                    if pos < chars.len() {
-                        segs.push((chars[pos..].iter().collect(), false));
-                    }
+                    let look = looks.borrow().get(&b0).cloned();
+                    let look = look.unwrap_or_else(|| {
+                        let mut b1 = i + 1;
+                        while b1 < results.len() && same(b1) {
+                            b1 += 1;
+                        }
+                        let lines: Vec<&str> = results[b0..b1].iter().map(|r| r.text.as_str()).collect();
+                        let toks = if syntax.ready() { syntax.highlight_lines(&h.path, &lines) } else { None };
+                        let look = Rc::new(BlockLook { dedent: block_dedent(lines.iter().copied()), toks: toks.clone().unwrap_or_default() });
+                        // Not cached before the syntax set has loaded, so colours follow once it has.
+                        if syntax.ready() {
+                            looks.borrow_mut().insert(b0, look.clone());
+                        }
+                        look
+                    });
+                    let toks = look.toks.get(i - b0);
+                    let runs = hit_runs(&h.text, look.dedent, toks.map(|t| t.as_slice()), &h.spans);
                     // Line-number gutter + monospace text. Context lines (no
                     // spans) are dimmed so the matched lines stand out.
                     let is_match = !h.spans.is_empty();
@@ -604,12 +628,16 @@ impl Search {
                         div().w(px(40.)).flex_none().pr(px(8.)).text_size(px(11.5)).text_color(gut_col).text_align(gpui::TextAlign::Right).font_family(mono.clone()).child((h.line + 1).to_string()),
                     );
                     let mut inner = div().flex().items_center().min_w_0().flex_1().overflow_hidden().font_family(mono.clone());
-                    for (seg, hot) in segs {
-                        if hot {
-                            inner = inner.child(div().flex_none().bg(th.find_match).rounded(px(2.)).px(px(1.)).text_size(px(12.5)).text_color(th.text).child(seg));
-                        } else {
-                            inner = inner.child(div().flex_none().text_size(px(12.5)).text_color(base_col).child(seg));
-                        }
+                    for run in runs {
+                        // Syntax colours; context lines are dimmed so matched lines stand out.
+                        let col = match run.color {
+                            Some(c) if is_match => c,
+                            Some(c) => crate::theme::mul_alpha(c, 0.55),
+                            None => base_col,
+                        };
+                        let mut seg = div().flex_none().whitespace_nowrap().text_size(px(12.5)).child(run.text);
+                        seg = if run.hot { seg.bg(th.find_match).rounded(px(2.)).text_color(th.text) } else { seg.text_color(col) };
+                        inner = inner.child(seg);
                     }
                     row = row.child(inner);
                     let click = open_action(&app_t, root.join(&*h.path), Some(h.line as usize), h.col as usize);
@@ -738,6 +766,58 @@ impl Search {
 
 }
 
+/// Leading whitespace (in chars) common to the non-blank lines of one result
+/// block. It is left out when the block is shown, so the block keeps its
+/// shape without the file's indentation.
+fn block_dedent<'a>(lines: impl IntoIterator<Item = &'a str>) -> usize {
+    lines.into_iter().filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0)
+}
+
+/// A piece of a result line in one syntax colour, inside or outside a match.
+#[derive(Debug, PartialEq)]
+struct Run {
+    text: String,
+    color: Option<Hsla>,
+    hot: bool,
+}
+
+/// Longest stretch of a result line shown (the row clips anyway).
+const HIT_MAX_CHARS: usize = 400;
+
+/// Split `text` from char `skip` on into runs of one syntax colour and match
+/// state. `toks` are syntax runs by byte length, `spans` the match as char
+/// ranges. Tabs show as four spaces.
+fn hit_runs(text: &str, skip: usize, toks: Option<&[(u32, crate::syntax::Tok)]>, spans: &[(usize, usize)]) -> Vec<Run> {
+    let mut runs: Vec<Run> = vec![];
+    let (mut tok_i, mut tok_end) = (0usize, toks.and_then(|t| t.first()).map_or(usize::MAX, |t| t.0 as usize));
+    for (ci, (bi, ch)) in text.char_indices().enumerate() {
+        if let Some(t) = toks {
+            while bi >= tok_end && tok_i + 1 < t.len() {
+                tok_i += 1;
+                tok_end += t[tok_i].0 as usize;
+            }
+        }
+        if ci < skip {
+            continue;
+        }
+        if ci >= skip + HIT_MAX_CHARS {
+            break;
+        }
+        let color = toks.and_then(|t| t.get(tok_i)).filter(|_| bi < tok_end).map(|t| t.1.color);
+        let hot = spans.iter().any(|&(a, b)| ci >= a && ci < b);
+        if !runs.last().is_some_and(|r| r.color == color && r.hot == hot) {
+            runs.push(Run { text: String::new(), color, hot });
+        }
+        let r = runs.last_mut().unwrap();
+        if ch == '\t' {
+            r.text.push_str("    ");
+        } else {
+            r.text.push(ch);
+        }
+    }
+    runs
+}
+
 /// "1 match in 1 file", "12+ matches in 3 files".
 fn search_summary(matches: usize, truncated: bool, files: usize) -> String {
     let (m, f) = (if matches == 1 && !truncated { "match" } else { "matches" }, if files == 1 { "file" } else { "files" });
@@ -746,6 +826,35 @@ fn search_summary(matches: usize, truncated: bool, files: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{Run, block_dedent, hit_runs};
+    use crate::syntax::Tok;
+    use gpui::{Hsla, hsla};
+
+    #[test]
+    fn result_blocks_keep_their_shape_without_the_files_indent() {
+        assert_eq!(block_dedent(["    if x:", "        y()", "", "    z()"]), 4);
+        assert_eq!(block_dedent(["x", "  y"]), 0);
+        assert_eq!(block_dedent(["\t\tif x {", "\t\t\ty"]), 2);
+        assert_eq!(block_dedent(["", "   "]), 0);
+    }
+
+    #[test]
+    fn result_lines_are_split_into_syntax_and_match_runs() {
+        let (a, b): (Hsla, Hsla) = (hsla(0., 0., 0.8, 1.), hsla(0.6, 0.5, 0.6, 1.));
+        let t = |color| Tok { color, bold: false, italic: false };
+        // "    let x = 1;": indent (a), `let` (b), rest (a); the match is `x`.
+        let toks = [(4, t(a)), (3, t(b)), (7, t(a))];
+        let run = |s: &str, c: Option<Hsla>, hot| Run { text: s.into(), color: c, hot };
+        assert_eq!(
+            hit_runs("    let x = 1;", 4, Some(&toks), &[(8, 9)]),
+            vec![run("let", Some(b), false), run(" ", Some(a), false), run("x", Some(a), true), run(" = 1;", Some(a), false)]
+        );
+        // Kept indentation and inner tabs show as spaces; no tokens yet.
+        assert_eq!(hit_runs("\t\tif\tx", 1, None, &[]), vec![run("    if    x", None, false)]);
+        // Char-based spans on multi-byte text.
+        assert_eq!(hit_runs("é = 1", 0, None, &[(0, 1)]), vec![run("é", None, true), run(" = 1", None, false)]);
+    }
+
     #[test]
     fn search_summary_counts_read_naturally() {
         use super::search_summary;
