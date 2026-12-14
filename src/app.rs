@@ -430,6 +430,18 @@ impl Node {
             _ => None,
         }
     }
+    /// The tab keyboard focus should go back to when what had it went away
+    /// (a picker or a tab closed, the panel hidden): `want` if it is showing,
+    /// else whatever its group shows in its place (never switch tabs to
+    /// reach a hidden one), else what the group `leaf_hint` shows, else the
+    /// first group's tab.
+    fn focus_target(&self, want: Option<&Tab>, leaf_hint: Option<u64>) -> Option<Tab> {
+        let shown = |id: u64| self.find_leaf(id).and_then(|l| l.active_tab());
+        want.and_then(|t| self.leaf_of_tab(t))
+            .or(leaf_hint.filter(|id| shown(*id).is_some()))
+            .and_then(shown)
+            .or_else(|| shown(self.first_leaf()))
+    }
 }
 
 /// A fresh window's layout: just the welcome/editor pane. The terminal panel
@@ -1056,6 +1068,54 @@ impl AppView {
         }
     }
 
+    /// Ask for keyboard focus on `tab` from an action handler, where the
+    /// window can't be focused directly; `render` applies the request.
+    fn request_focus(&mut self, tab: &Tab, cx: &mut Context<Self>) {
+        match tab {
+            Tab::Editor(p) => self.focus_editor = Some(p.clone()),
+            Tab::Terminal(n) => self.focus_term = Some(*n),
+            Tab::Review => self.focus_review(cx),
+            Tab::SearchResults => self.search.focus_pending = true,
+            Tab::Welcome => {}
+        }
+    }
+
+    /// Focus `tab` from `render`, in this frame. A request is left behind for
+    /// editors and terminals in case their element isn't in the tree yet; its
+    /// baseline is the focus from before, so the user focusing something else
+    /// first cancels it. (A request alone would wait for the next render,
+    /// which may only come with the next key, and then steal focus from
+    /// whatever that key opened, such as the find bar.)
+    fn focus_now(&mut self, tab: Option<Tab>, window: &mut Window, cx: &mut Context<Self>) {
+        let before = window.focused(cx);
+        match tab {
+            Some(Tab::Editor(p)) if self.docs.contains_key(&p) => {
+                let fh = self.docs[&p].read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+                self.focus_editor = Some(p);
+                self.focus_editor_baseline = Some(before);
+            }
+            Some(Tab::Terminal(n)) if self.terms.contains_key(&n) => {
+                let fh = self.terms[&n].read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+                self.focus_term = Some(n);
+                self.focus_term_baseline = Some(before);
+            }
+            Some(Tab::Review) => {
+                let fh = self.review_focus.clone();
+                window.focus(&fh, cx);
+            }
+            Some(Tab::SearchResults) => {
+                let fh = self.search.input.read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+            }
+            _ => {
+                let fh = self.root_focus.clone();
+                window.focus(&fh, cx);
+            }
+        }
+    }
+
     fn editor_leaf(&self) -> Option<u64> {
         if let Some(p) = &self.active_doc
             && let Some(id) = self.layout.leaf_of_tab(&Tab::Editor(p.clone()))
@@ -1437,9 +1497,12 @@ impl AppView {
                 self.layout.remove_tab(t);
             }
             self.hidden_panel = tabs;
-            if let Some(p) = self.active_doc.clone() {
-                self.focus_tab(&Tab::Editor(p.clone()));
-                self.focus_editor = Some(p);
+            // Back to what the editor area shows: the active file, or the tab
+            // in front of it (Search Results, the review), without switching.
+            let want = self.active_doc.clone().map(Tab::Editor);
+            if let Some(t) = self.layout.focus_target(want.as_ref(), None) {
+                self.focus_tab(&t);
+                self.request_focus(&t, cx);
             }
         } else if self.hidden_panel.is_empty() {
             self.new_terminal(cx);
@@ -4713,28 +4776,13 @@ impl Render for AppView {
         // (default: the active editor), falling back to the root so app-level
         // actions always dispatch.
         if !had_pending_focus && (window.focused(cx).is_none() || self.root_focus.is_focused(window)) {
-            let mut requested = false;
-            match &self.last_focused {
-                Some(LastFocus::Editor(p)) if self.docs.contains_key(p) => {
-                    self.focus_editor = Some(p.clone());
-                    requested = true;
-                }
-                Some(LastFocus::Terminal(n)) if self.terms.contains_key(n) => {
-                    self.focus_term = Some(*n);
-                    requested = true;
-                }
-                _ => {}
-            }
-            if !requested {
-                if let Some(p) = self.active_doc.clone().filter(|p| self.docs.contains_key(p)) {
-                    self.focus_editor = Some(p);
-                    requested = true;
-                }
-            }
-            if !requested {
-                let fh = self.root_focus.clone();
-                window.focus(&fh, cx);
-            }
+            let want = match &self.last_focused {
+                Some(LastFocus::Editor(p)) if self.docs.contains_key(p) => Some(Tab::Editor(p.clone())),
+                Some(LastFocus::Terminal(n)) if self.terms.contains_key(n) => Some(Tab::Terminal(*n)),
+                _ => self.active_doc.clone().filter(|p| self.docs.contains_key(p)).map(Tab::Editor),
+            };
+            let target = self.layout.focus_target(want.as_ref(), self.focused_leaf);
+            self.focus_now(target, window, cx);
         }
         // active doc / focused leaf from actual focus (visible editors only)
         {
@@ -5217,6 +5265,42 @@ fn keymap(mac: bool) -> (Vec<KeyBinding>, Vec<KeyDef>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split(id: u64, a: Node, b: Node) -> Node {
+        Node { id, kind: NodeKind::Split { dir: Dir::Col, ratio: 0.7, a: Box::new(a), b: Box::new(b) } }
+    }
+    fn showing(mut n: Node, tab: &Tab) -> Node {
+        if let NodeKind::Leaf { tabs, active } = &mut n.kind {
+            *active = tabs.iter().position(|t| t == tab).unwrap();
+        }
+        n
+    }
+
+    #[test]
+    fn focus_returns_to_what_is_showing() {
+        let a = Tab::Editor(PathBuf::from("/w/a.py"));
+        let b = Tab::Editor(PathBuf::from("/w/b.py"));
+        let main = Node::leaf(1, vec![a.clone(), Tab::SearchResults, b.clone()]);
+        let term = Node::leaf(2, vec![Tab::Terminal(7)]);
+
+        // The tab that had focus is still showing: it gets focus back.
+        let l = split(3, showing(main.clone(), &a), term.clone());
+        assert_eq!(l.focus_target(Some(&a), None), Some(a.clone()));
+        assert_eq!(l.focus_target(Some(&Tab::Terminal(7)), None), Some(Tab::Terminal(7)));
+
+        // The editor that had focus is now behind Search Results: focus goes to
+        // Search Results, the tab on screen, instead of switching tabs.
+        let l = split(3, showing(main.clone(), &Tab::SearchResults), term.clone());
+        assert_eq!(l.focus_target(Some(&a), None), Some(Tab::SearchResults));
+
+        // The tab that had focus is gone (closed, or a hidden terminal):
+        // whatever the hinted group shows now, else the first group's tab.
+        let l = split(3, showing(main.clone(), &b), Node::leaf(2, vec![Tab::Terminal(8)]));
+        assert_eq!(l.focus_target(Some(&Tab::Terminal(7)), Some(1)), Some(b.clone()));
+        assert_eq!(l.focus_target(Some(&Tab::Terminal(7)), Some(2)), Some(Tab::Terminal(8)));
+        assert_eq!(l.focus_target(None, None), Some(b.clone()));
+        assert_eq!(l.focus_target(None, Some(99)), Some(b));
+    }
 
     #[test]
     fn key_labels_format_per_platform() {

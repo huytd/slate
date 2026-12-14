@@ -113,6 +113,20 @@ key Return; settle 0.5; key Escape; settle 0.5; key ctrl+s; settle
 check "find and replace" 05c-replace.png "one line changed, OrderedDict → ODICT" \
   bash -c "d=\$(diff '$OUT/before-replace.py' '$FX/requests/sessions.py'); [ \$(grep -c '^>' <<<\"\$d\") = 1 ] && grep '^>' <<<\"\$d\" | grep -q ODICT && grep '^<' <<<\"\$d\" | grep -q OrderedDict"
 
+# 4d. Focus comes back to the editor when a picker is dismissed with Escape, and
+# a find opened right after takes the keys (they used to go into the file).
+key ctrl+shift+p; settle; key Escape; settle
+key ctrl+f; settle; typ "def send"; settle; shot "$OUT/05d-find-after-picker.png"
+key Escape; settle; key Left; typ "#PICKFIND"; key ctrl+s; settle
+check "picker dismissed → find" 05d-find-after-picker.png "marker landed on 'def send'" \
+  bash -c "grep -q '#PICKFINDdef send' '$FX/requests/sessions.py'"
+
+# 4e. Closing a tab hands the keyboard to the tab shown in its place.
+key ctrl+p; settle; typ "api.py"; settle; key Return; settle 1.5
+key ctrl+w; settle; typ "#AFTERCLOSE"; key ctrl+s; settle; shot "$OUT/05e-after-close.png"
+check "close tab → keys reach the next tab" 05e-after-close.png "marker typed into sessions.py" \
+  bash -c "grep -q '#AFTERCLOSE' '$FX/requests/sessions.py'"
+
 # 5. Edit a 125k-line file
 key ctrl+p; settle; typ "big.rs"; settle; key Return; settle 2
 key ctrl+g; settle; typ "100000"; key Return; settle
