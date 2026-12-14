@@ -38,7 +38,10 @@ changes panel passed as long as the app had not crashed.
   replacement) and passes now. The two hardened steps pass on both, so they
   were not hiding a broken feature.
 
-**Results.** Smoke 13/13. PERF_PLACEHOLDER
+**Results.** Smoke 13/13. `perf-ab.sh` against main, 5 interleaved runs a
+side: 0 improved, 0 regressed, 39 unchanged
+([`proof/round-7/perf-ab.md`](proof/round-7/perf-ab.md)). Key dispatch
+checks one more context predicate per binding, which does not show up.
 
 ## Round 6: find in file works, and keeps up in huge files
 

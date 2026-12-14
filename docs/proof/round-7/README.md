@@ -46,4 +46,5 @@ changes-panel step opens: [`smoke-changes-diff.png`](smoke-changes-diff.png).
 ## Speed
 
 This round changes key dispatch only. `perf-ab.sh` against main, 5
-interleaved runs a side: [`perf-ab.md`](perf-ab.md).
+interleaved runs a side: 0 improved, 0 regressed, 39 unchanged
+([`perf-ab.md`](perf-ab.md)).
